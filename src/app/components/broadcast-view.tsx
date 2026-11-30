@@ -98,6 +98,18 @@ function formatRecipientCount(value: number): string {
   return recipientCountFormatter.format(value);
 }
 
+function groupPreflightWarnings(warnings: BroadcastPreflightResult["warnings"]) {
+  const groups = new Map<string, { message: string; rowNumbers: number[]; count: number }>();
+  for (const warning of warnings) {
+    const key = `${warning.code}\0${warning.message}`;
+    const group = groups.get(key) ?? { message: warning.message, rowNumbers: [], count: 0 };
+    group.count += 1;
+    if (warning.rowNumber != null && group.rowNumbers.length < 3) group.rowNumbers.push(warning.rowNumber);
+    groups.set(key, group);
+  }
+  return [...groups.values()];
+}
+
 function recipientLimitExceededMessage(currentCount: number): string {
   const excess = Math.max(0, currentCount - MAX_BROADCAST_RECIPIENTS);
   return `Maksimal ${formatRecipientCount(MAX_BROADCAST_RECIPIENTS)} penerima dalam satu broadcast. Saat ini terdapat ${formatRecipientCount(currentCount)} penerima. Kurangi ${formatRecipientCount(excess)} penerima untuk melanjutkan.`;
@@ -736,6 +748,10 @@ export function BroadcastView({ onViewHistory, onBroadcastSent, user }: Broadcas
   const [checkingDuplicateRisk, setCheckingDuplicateRisk] = useState(false);
   const [duplicateRiskAcknowledged, setDuplicateRiskAcknowledged] = useState(false);
   const [preflightResult, setPreflightResult] = useState<BroadcastPreflightResult | null>(null);
+  const groupedPreflightWarnings = useMemo(
+    () => groupPreflightWarnings(preflightResult?.warnings ?? []),
+    [preflightResult],
+  );
   const sendInFlightRef = useRef(false);
   const createAttemptRef = useRef<BroadcastCreateAttempt | null>(null);
   const [progressModalOpen, setProgressModalOpen] = useState(false);
@@ -2451,6 +2467,8 @@ export function BroadcastView({ onViewHistory, onBroadcastSent, user }: Broadcas
         title="Ringkasan Pre-flight Broadcast"
         description="Blocker harus diperbaiki. Warning dapat dilanjutkan setelah konfirmasi; informasi tidak menghalangi pengiriman."
         onClose={() => setPreflightResult(null)}
+        maxWidthClassName="max-w-lg"
+        scrollBody
         footer={(
           <div className="flex justify-end gap-3">
             <Button variant="outline" onClick={() => setPreflightResult(null)}>Kembali</Button>
@@ -2486,12 +2504,23 @@ export function BroadcastView({ onViewHistory, onBroadcastSent, user }: Broadcas
             <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-800 space-y-1">
               <strong className="block">BLOCKER</strong>
               {preflightResult?.blockers.slice(0, 20).map((item, index) => <div key={`${item.code}-${index}`}>{item.rowNumber ? `Baris #${item.rowNumber}: ` : ""}{item.message}</div>)}
+              {(preflightResult?.blockers.length ?? 0) > 20 && <div>Dan {formatRecipientCount(preflightResult!.blockers.length - 20)} blocker lainnya.</div>}
             </div>
           )}
           {(preflightResult?.warnings.length ?? 0) > 0 && (
             <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 space-y-1">
               <strong className="block">WARNING</strong>
-              {preflightResult?.warnings.slice(0, 20).map((item, index) => <div key={`${item.code}-${index}`}>{item.rowNumber ? `Baris #${item.rowNumber}: ` : ""}{item.message}</div>)}
+              {groupedPreflightWarnings.slice(0, 20).map((group, index) => (
+                <div key={`${group.message}-${index}`}>
+                  {group.rowNumbers.length > 0 && (group.count > 1
+                    ? `${formatRecipientCount(group.count)} baris (contoh: ${group.rowNumbers.map((row) => `#${row}`).join(", ")}): `
+                    : `Baris #${group.rowNumbers[0]}: `)}
+                  {group.message}
+                </div>
+              ))}
+              {groupedPreflightWarnings.length > 20 && (
+                <div>Dan {formatRecipientCount(groupedPreflightWarnings.length - 20)} jenis peringatan lainnya.</div>
+              )}
             </div>
           )}
           {(preflightResult?.duplicateRisks.length ?? 0) > 0 && (

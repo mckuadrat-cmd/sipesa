@@ -11,6 +11,7 @@ type AppModalProps = {
   closeDisabled?: boolean;
   closeOnContentClick?: boolean;
   maxWidthClassName?: string;
+  scrollBody?: boolean;
   children: ReactNode;
   footer?: ReactNode;
 };
@@ -24,6 +25,7 @@ export function AppModal({
   closeDisabled = false,
   closeOnContentClick = false,
   maxWidthClassName = "max-w-md",
+  scrollBody = false,
   children,
   footer,
 }: AppModalProps) {
@@ -109,7 +111,7 @@ export function AppModal({
         aria-label={title ? undefined : "Dialog"}
         aria-describedby={description ? descriptionId : undefined}
         tabIndex={-1}
-        className={`w-full ${maxWidthClassName} rounded-2xl bg-white shadow-2xl overflow-hidden my-4 sm:my-0`}
+        className={`w-full ${maxWidthClassName} rounded-2xl bg-white shadow-2xl overflow-hidden my-4 sm:my-0 ${scrollBody ? "flex max-h-[calc(100dvh-2rem)] flex-col" : ""}`}
         onMouseDown={(e) => {
           if (closeOnContentClick && closeOnBackdrop && !closeDisabled) {
             onClose?.();
@@ -119,7 +121,7 @@ export function AppModal({
         }}
       >
         {(title || description || onClose) && (
-          <div className="border-b px-6 py-4 flex items-start justify-between gap-4">
+          <div className={`border-b px-6 py-4 flex items-start justify-between gap-4 ${scrollBody ? "shrink-0" : ""}`}>
             <div className="flex-1 min-w-0">
               {title && <h3 id={titleId} className="text-lg font-semibold text-slate-900">{title}</h3>}
               {description && <p id={descriptionId} className="mt-1 text-sm text-slate-500">{description}</p>}
@@ -146,9 +148,9 @@ export function AppModal({
           </div>
         )}
 
-        <div className="px-6 py-5">{children}</div>
+        <div className={`px-6 py-5 ${scrollBody ? "min-h-0 overflow-y-auto" : ""}`}>{children}</div>
 
-        {footer && <div className="border-t px-6 py-4">{footer}</div>}
+        {footer && <div className={`border-t px-6 py-4 ${scrollBody ? "shrink-0" : ""}`}>{footer}</div>}
       </div>
     </div>,
     document.body,
