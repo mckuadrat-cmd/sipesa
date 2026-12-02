@@ -5,7 +5,7 @@ import { Button } from "./ui/button";
 import { Input } from "./ui/input";
 import { Badge } from "./ui/badge";
 import { AppModal } from "./AppModal";
-import { api, type ManualPaymentRequest, type PaymentDestination } from "../lib/api";
+import { api, type ManualPaymentRequest, type PaymentDestination, type PaymentMode } from "../lib/api";
 import { useVisibilityRefresh } from "../hooks/use-visibility-refresh";
 
 type BillingData = {
@@ -57,6 +57,8 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
   }, [billingData]);
 
   const [topupAmount, setTopupAmount] = useState("");
+  const [paymentMode, setPaymentMode] = useState<PaymentMode | null>(null);
+  const [paymentModeError, setPaymentModeError] = useState<string | null>(null);
   const [destinations, setDestinations] = useState<PaymentDestination[]>([]);
   const [destinationsLoading, setDestinationsLoading] = useState(true);
   const [destinationsError, setDestinationsError] = useState<string | null>(null);
@@ -76,6 +78,17 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
   const [proofLoadingId, setProofLoadingId] = useState<string | null>(null);
   const [notice, setNotice] = useState<{ title: string; message: string } | null>(null);
   const proofInputRef = useRef<HTMLInputElement>(null);
+
+  const loadPaymentMode = useCallback(async () => {
+    const result = await api.getPaymentSettings();
+    if (result.success) {
+      setPaymentMode(result.data.payment_mode === "midtrans" ? "midtrans" : "manual");
+      setPaymentModeError(null);
+    } else {
+      setPaymentMode(null);
+      setPaymentModeError(result.error);
+    }
+  }, []);
 
   const loadDestinations = useCallback(async () => {
     setDestinationsLoading(true);
@@ -102,12 +115,15 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
     if (!background) setRequestsLoading(false);
   }, []);
 
-  const refreshRequests = useVisibilityRefresh(() => loadRequests(true), { intervalMs: 30_000 });
+  const refreshRequests = useVisibilityRefresh(async () => {
+    await Promise.all([loadRequests(true), loadPaymentMode()]);
+  }, { intervalMs: 30_000 });
 
   useEffect(() => {
+    void loadPaymentMode();
     void loadDestinations();
     void loadRequests();
-  }, [loadDestinations, loadRequests]);
+  }, [loadPaymentMode, loadDestinations, loadRequests]);
 
   useEffect(() => {
     const destination = draft?.destination;
@@ -145,7 +161,27 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
       setFlowError("Masukkan jumlah token yang valid dan pastikan harga token tersedia.");
       return;
     }
-    if (!selectedDestination) {
+    if (paymentMode === "midtrans") {
+      if (mutation) return;
+      setMutation("create");
+      setFlowError(null);
+      const result = await api.createMidtransPayment(amountTokens);
+      if (result.success) {
+        try {
+          const redirect = new URL(result.data.redirect_url);
+          if (redirect.protocol !== "https:" || !["app.midtrans.com", "app.sandbox.midtrans.com"].includes(redirect.hostname)) throw new Error("URL pembayaran Midtrans tidak valid");
+          window.location.assign(redirect.toString());
+          return;
+        } catch {
+          setFlowError("Tautan pembayaran Midtrans tidak valid.");
+        }
+      } else {
+        setFlowError(result.error);
+      }
+      setMutation(null);
+      return;
+    }
+    if (paymentMode !== "manual" || !selectedDestination) {
       setFlowError("Pilih metode pembayaran yang tersedia.");
       return;
     }
@@ -270,14 +306,14 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
     usage: "Pemakaian",
     adjustment: "Penyesuaian",
     refund: "Pengembalian",
-    midtrans: "Gateway (Legacy)",
+    midtrans: "Midtrans",
   })[type] ?? type;
 
   return (
     <div className="w-full p-4 sm:p-6 md:p-8 bg-white overflow-x-hidden">
       <div className="mb-6">
         <h1 className="text-2xl font-extrabold text-slate-900">Billing & Token</h1>
-        <p className="text-sm text-slate-500 mt-1.5 max-w-2xl">Tambah saldo melalui transfer langsung dan verifikasi manual.</p>
+        <p className="text-sm text-slate-500 mt-1.5 max-w-2xl">{paymentMode === "midtrans" ? "Tambah saldo melalui Midtrans. Token masuk setelah pembayaran dikonfirmasi." : "Tambah saldo melalui transfer langsung dan verifikasi manual."}</p>
       </div>
 
       {safe.currentTokens < 100 && (
@@ -296,15 +332,15 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
       <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
         <Card className="p-5 sm:p-6 min-w-0">
           <h3 className="mb-1">Top-up Token</h3>
-          <p className="text-sm text-slate-500 mb-5">Pilih nominal dan rekening tujuan. Saldo dikreditkan setelah bukti diverifikasi.</p>
+          <p className="text-sm text-slate-500 mb-5">{paymentMode === "midtrans" ? "Pilih jumlah token, lalu lanjutkan ke halaman pembayaran Midtrans." : "Pilih nominal dan rekening tujuan. Saldo dikreditkan setelah bukti diverifikasi."}</p>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-4">
             {[100, 250, 500, 1000].map((tokens) => <Button key={tokens} type="button" variant={topupAmount === String(tokens) ? "default" : "outline"} onClick={() => setTopupAmount(String(tokens))}>{tokens.toLocaleString("id-ID")}</Button>)}
           </div>
           <label htmlFor="topup-token-amount" className="block text-sm font-medium text-slate-700 mb-1.5">Jumlah token</label>
           <Input id="topup-token-amount" type="number" min="1" value={topupAmount} onChange={(event) => setTopupAmount(event.target.value)} aria-invalid={Boolean(topupAmount && !amountIsValid)} disabled={Boolean(mutation)} />
-          <div className="bg-slate-50 border rounded-lg p-4 my-4"><p className="text-sm text-slate-500">Nominal top-up (belum termasuk kode unik)</p><p className="text-xl font-bold">Rp {((amountTokens || 0) * safe.tokenPrice).toLocaleString("id-ID")}</p></div>
+          <div className="bg-slate-50 border rounded-lg p-4 my-4"><p className="text-sm text-slate-500">{paymentMode === "midtrans" ? "Nominal pembayaran" : "Nominal top-up (belum termasuk kode unik)"}</p><p className="text-xl font-bold">Rp {((amountTokens || 0) * safe.tokenPrice).toLocaleString("id-ID")}</p></div>
 
-          <fieldset disabled={Boolean(mutation)} className="space-y-2 mb-4">
+          {paymentMode === "manual" && <fieldset disabled={Boolean(mutation)} className="space-y-2 mb-4">
             <legend className="text-sm font-medium text-slate-700 mb-2">Metode pembayaran</legend>
             {destinationsLoading ? <p className="text-sm text-slate-500">Memuat metode pembayaran…</p> : destinationsError ? (
               <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700"><p>{destinationsError}</p><Button type="button" variant="outline" size="sm" onClick={() => void loadDestinations()} className="mt-2"><RefreshCw className="w-4 h-4 mr-1" aria-hidden="true" />Coba Lagi</Button></div>
@@ -314,10 +350,11 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
                 <span><span className="block font-semibold text-sm">{destination.provider_name}</span><span className="block text-xs text-slate-500">{destination.method === "qris_static" ? "QRIS Statis" : `Transfer Bank • ${destination.account_reference}`}</span></span>
               </label>
             ))}
-          </fieldset>
+          </fieldset>}
+          {paymentModeError && <div role="alert" className="text-sm text-red-700 mb-3">Gagal memuat metode pembayaran. <Button type="button" variant="link" onClick={() => void loadPaymentMode()}>Coba Lagi</Button></div>}
           {flowError && !flowOpen && <p role="alert" className="text-sm text-red-700 mb-3">{flowError}</p>}
-          <Button type="button" onClick={() => void beginPayment()} disabled={!amountIsValid || !selectedDestination || Boolean(mutation)} className="w-full">{mutation === "create" ? "Membuat Permintaan…" : "Lanjutkan Pembayaran"}</Button>
-          {!selectedDestination && !destinationsLoading && destinations.length > 0 && <p className="text-xs text-slate-500 mt-2">Pilih metode pembayaran untuk melanjutkan.</p>}
+          <Button type="button" onClick={() => void beginPayment()} disabled={!amountIsValid || !paymentMode || (paymentMode === "manual" && !selectedDestination) || Boolean(mutation)} className="w-full">{mutation === "create" ? "Membuat Pembayaran…" : "Lanjutkan Pembayaran"}</Button>
+          {paymentMode === "manual" && !selectedDestination && !destinationsLoading && destinations.length > 0 && <p className="text-xs text-slate-500 mt-2">Pilih metode pembayaran untuk melanjutkan.</p>}
         </Card>
 
         <Card className="p-5 sm:p-6 min-w-0">
@@ -325,7 +362,7 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
           {requestsError && <div className="mb-3 border border-amber-200 bg-amber-50 rounded-lg p-3 text-sm text-amber-800">{requests.length > 0 ? "Data terakhir ditampilkan. Gagal memperbarui riwayat." : requestsError}<Button type="button" variant="link" className="h-auto px-2" onClick={() => void loadRequests()}>Coba Lagi</Button></div>}
           <div className="space-y-3 max-h-[520px] overflow-y-auto pr-1">
             {requestsLoading && history.length === 0 ? <p className="text-sm text-slate-500 py-10 text-center">Memuat riwayat…</p> : history.length === 0 ? <p className="text-sm text-slate-500 py-10 text-center">Belum ada riwayat pembayaran atau transaksi.</p> : history.map((item) => item.kind === "ledger" ? (
-              <div key={item.key} className="border rounded-lg p-4 flex justify-between gap-3"><div><Badge variant="outline">{transactionLabel(item.transaction.type)}</Badge><p className="text-sm font-medium mt-2 break-words">{item.transaction.description}</p><p className="text-xs text-slate-500">{formatDate(item.transaction.date)}</p></div><p className="text-sm font-semibold whitespace-nowrap">{item.transaction.type === "usage" ? "-" : "+"}{Number(item.transaction.amount).toLocaleString("id-ID")} token</p></div>
+              <div key={item.key} className="border rounded-lg p-4 flex justify-between gap-3"><div><Badge variant="outline">{transactionLabel(item.transaction.type)}</Badge><p className="text-sm font-medium mt-2 break-words">{item.transaction.description}</p><p className="text-xs text-slate-500">{formatDate(item.transaction.date)}</p>{item.transaction.type === "midtrans" && <p className="text-xs text-amber-700">{item.transaction.status === "failed" ? "Pembayaran gagal" : "Menunggu konfirmasi pembayaran"}</p>}</div><p className="text-sm font-semibold whitespace-nowrap">{item.transaction.type === "midtrans" ? "" : item.transaction.type === "usage" ? "-" : "+"}{Number(item.transaction.amount).toLocaleString("id-ID")} token</p></div>
             ) : (
               <div key={item.key} className="border rounded-lg p-4 space-y-3">
                 <div className="flex flex-wrap justify-between gap-2"><Badge className={requestBadge(item.request.status)}>{item.request.status_label}</Badge><span className="text-xs text-slate-500">{formatDate(item.request.created_at)}</span></div>

@@ -1,6 +1,7 @@
 import { Hono } from "npm:hono";
 import { cors } from "npm:hono/cors";
 import { createClient } from "jsr:@supabase/supabase-js@2";
+import { verifyMidtransSignature, matchesStoredPayment, isPaidNotification } from "./security.ts";
 
 const app = new Hono();
 
@@ -26,20 +27,9 @@ function sb() {
   });
 }
 
-// Helper to compute sha-512 hex signature
-async function computeSignature(orderId: string, statusCode: string, grossAmount: string, serverKey: string): Promise<string> {
-  const rawString = orderId + statusCode + grossAmount + serverKey;
-  const encoder = new TextEncoder();
-  const data = encoder.encode(rawString);
-  const hashBuffer = await crypto.subtle.digest("SHA-512", data);
-  const hashArray = Array.from(new Uint8Array(hashBuffer));
-  return hashArray.map(b => b.toString(16).padStart(2, "0")).join("");
-}
-
 app.post("/", async (c) => {
   try {
     const payload = await c.req.json();
-    console.log("Midtrans Webhook Received:", JSON.stringify(payload));
 
     const {
       order_id,
@@ -50,20 +40,19 @@ app.post("/", async (c) => {
       fraud_status
     } = payload;
 
-    if (!order_id) {
-      return c.json({ error: "Missing order_id" }, 400);
+    if (typeof order_id !== "string" || typeof status_code !== "string" || typeof gross_amount !== "string" || typeof signature_key !== "string") {
+      return c.json({ error: "Invalid notification" }, 400);
     }
 
-    const serverKey = Deno.env.get("MIDTRANS_SERVER_KEY") || "";
-    if (!serverKey) {
-      console.error("MIDTRANS_SERVER_KEY is not configured.");
-      return c.json({ error: "Server Key configuration missing" }, 500);
+    const signatureSecretKey = Deno.env.get("MIDTRANS_SIGNATURE_SECRET_KEY")?.trim() || "";
+    if (!signatureSecretKey) {
+      console.error("MIDTRANS_SIGNATURE_SECRET_KEY is not configured.");
+      return c.json({ error: "Signature secret configuration missing" }, 500);
     }
 
     // 1. Verify Midtrans Signature
-    const calculatedSignature = await computeSignature(order_id, status_code, gross_amount, serverKey);
-    if (calculatedSignature !== signature_key) {
-      console.warn(`Invalid signature for order_id: ${order_id}. Calculated: ${calculatedSignature}, Received: ${signature_key}`);
+    if (!await verifyMidtransSignature(order_id, status_code, gross_amount, signature_key, signatureSecretKey)) {
+      console.warn(`Invalid signature for order_id: ${order_id}`);
       return c.json({ error: "Invalid signature_key" }, 403);
     }
 
@@ -88,18 +77,19 @@ app.post("/", async (c) => {
     }
 
     const tx = txRow.value;
+    if (!matchesStoredPayment(order_id, gross_amount, tx)) {
+      return c.json({ error: "Transaction amount mismatch" }, 400);
+    }
 
     // Check if this transaction has already been added to billing_transactions (idempotency check)
     const { data: existingTx, error: checkTxErr } = await supa
       .from("billing_transactions")
       .select("id")
-      .eq("ref_type", "midtrans")
-      .eq("ref_id", order_id)
+      .eq("provider", "midtrans")
+      .eq("external_reference", order_id)
       .maybeSingle();
 
-    if (checkTxErr) {
-      console.error("Gagal memeriksa duplikasi transaksi:", checkTxErr);
-    }
+    if (checkTxErr) return c.json({ error: "Could not check transaction state" }, 500);
 
     if (existingTx || tx.status === "success" || tx.status === "settlement") {
       console.log(`Transaksi ${order_id} sudah diproses sebelumnya.`);
@@ -120,14 +110,13 @@ app.post("/", async (c) => {
     }
 
     // 3. Process payment status
-    const isSuccess =
-      transaction_status === "settlement" ||
-      (transaction_status === "capture" && (fraud_status === "accept" || !fraud_status));
+    const isSuccess = isPaidNotification(status_code, transaction_status, fraud_status);
 
     const isFailure =
       transaction_status === "deny" ||
       transaction_status === "cancel" ||
-      transaction_status === "expire";
+      transaction_status === "expire" ||
+      transaction_status === "failure";
 
     if (isSuccess) {
       // Signature verification above belongs to the provider boundary. The
@@ -139,7 +128,7 @@ app.post("/", async (c) => {
         p_amount_idr: Number(tx.amount_idr),
         p_description: `Top-up otomatis (${tx.amount_tokens} token) - Order ID: ${order_id}`,
         p_ref_type: "midtrans",
-        p_ref_id: order_id,
+        p_ref_id: null,
         p_actor_user_id: tx.user_id || null,
         p_provider: "midtrans",
         p_external_reference: order_id,

@@ -46,6 +46,13 @@ export type PaymentDestination = {
   has_qris: boolean;
 };
 
+export type PaymentMode = "manual" | "midtrans";
+export type PaymentSettings = {
+  payment_mode: PaymentMode;
+  midtrans_ready?: boolean;
+  midtrans_environment?: "sandbox" | "production";
+};
+
 export type ManualPaymentRequest = {
   id: string;
   org_id?: string;
@@ -864,18 +871,18 @@ export const api = {
     return fail("Top-up saldo langsung tidak tersedia. Buat permintaan pembayaran terlebih dahulu.");
   },
 
-  async createMidtransPayment(amount: number, tokens: number): Promise<AppResult<any>> {
+  async createMidtransPayment(tokens: number): Promise<AppResult<{ redirect_url: string; order_id: string }>> {
     const res = await apiFetch<any>(`${API_PREFIX}/billing/midtrans/create`, {
       method: "POST",
-      body: JSON.stringify({ amount, tokens }),
+      body: JSON.stringify({ tokens }),
     });
 
     if (isApiFail(res)) return fail(res.error);
     return ok(res.data);
   },
 
-  async getPaymentSettings(): Promise<AppResult<any>> {
-    const res = await apiFetch<any>(`${API_PREFIX}/billing/payment-settings`, { method: "GET" });
+  async getPaymentSettings(): Promise<AppResult<PaymentSettings>> {
+    const res = await apiFetch<PaymentSettings>(`${API_PREFIX}/billing/payment-settings`, { method: "GET" });
     if (isApiFail(res)) return fail(res.error);
     return ok(res.data);
   },
@@ -932,14 +939,14 @@ export const api = {
     return ok(URL.createObjectURL(res.data));
   },
 
-  async getSuperadminPaymentSettings(): Promise<AppResult<any>> {
-    const res = await apiFetch<any>(`${API_PREFIX}/superadmin/payment-settings`, { method: "GET" });
+  async getSuperadminPaymentSettings(): Promise<AppResult<PaymentSettings>> {
+    const res = await apiFetch<PaymentSettings>(`${API_PREFIX}/superadmin/payment-settings`, { method: "GET" });
     if (isApiFail(res)) return fail(res.error);
     return ok(res.data);
   },
 
-  async updateSuperadminPaymentSettings(settings: any): Promise<AppResult<any>> {
-    const res = await apiFetch<any>(`${API_PREFIX}/superadmin/payment-settings`, {
+  async updateSuperadminPaymentSettings(settings: Pick<PaymentSettings, "payment_mode">): Promise<AppResult<PaymentSettings>> {
+    const res = await apiFetch<PaymentSettings>(`${API_PREFIX}/superadmin/payment-settings`, {
       method: "PUT",
       body: JSON.stringify(settings),
     });

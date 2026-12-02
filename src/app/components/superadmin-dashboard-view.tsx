@@ -25,7 +25,7 @@ import {
   Upload,
   Scale,
 } from "lucide-react";
-import { api } from "../lib/api";
+import { api, type PaymentMode } from "../lib/api";
 import { toast } from "sonner";
 import { AppModal } from "./AppModal";
 import { ADVERTISED_PLAN_TOKEN_PRICE_IDR } from "../lib/pricingCatalog";
@@ -139,24 +139,12 @@ export function SuperadminDashboardView() {
   const [loadingRequests, setLoadingRequests] = useState(false);
   const [paymentStatusFilter, setPaymentStatusFilter] = useState("submitted");
   const [paymentDetail, setPaymentDetail] = useState<any | null>(null);
-  const [bankTransferText, setBankTransferText] = useState("");
-  const [gopayText, setGopayText] = useState("");
-  const [qrisBase64, setQrisBase64] = useState<string | null>(null);
-  const [qrisFileName, setQrisFileName] = useState("");
   const [submittingSettings, setSubmittingSettings] = useState(false);
-
-  // Structured Payment Settings State
-  const [bankEnabled, setBankEnabled] = useState(false);
-  const [bankName, setBankName] = useState("BCA");
-  const [bankAccountNumber, setBankAccountNumber] = useState("");
-  const [bankAccountName, setBankAccountName] = useState("");
-
-  const [ewalletEnabled, setEwalletEnabled] = useState(false);
-  const [ewalletProvider, setEwalletProvider] = useState("GoPay");
-  const [ewalletPhoneNumber, setEwalletPhoneNumber] = useState("");
-  const [ewalletAccountName, setEwalletAccountName] = useState("");
-
-  const [qrisEnabled, setQrisEnabled] = useState(false);
+  const [paymentMode, setPaymentMode] = useState<PaymentMode>("manual");
+  const [paymentSettingsLoaded, setPaymentSettingsLoaded] = useState(false);
+  const [paymentSettingsError, setPaymentSettingsError] = useState<string | null>(null);
+  const [midtransReady, setMidtransReady] = useState(false);
+  const [midtransEnvironment, setMidtransEnvironment] = useState<"sandbox" | "production">("sandbox");
 
   const [rejectModalOpen, setRejectModalOpen] = useState(false);
   const [selectedRequest, setSelectedRequest] = useState<any | null>(null);
@@ -291,91 +279,31 @@ export function SuperadminDashboardView() {
       const res = await api.getSuperadminPaymentSettings();
       if (res.success && res.data) {
         const d = res.data;
-        setBankTransferText(d.bank_transfer || "");
-        setGopayText(d.gopay || "");
-        setQrisBase64(d.qris_url || null);
-        setQrisFileName(d.qris_url ? "QRIS_Barcode.png" : "");
-
-        setBankEnabled(!!d.bank?.enabled);
-        setBankName(d.bank?.bank_name || "BCA");
-        setBankAccountNumber(d.bank?.account_number || "");
-        setBankAccountName(d.bank?.account_name || "");
-
-        setEwalletEnabled(!!d.ewallet?.enabled);
-        setEwalletProvider(d.ewallet?.provider || "GoPay");
-        setEwalletPhoneNumber(d.ewallet?.phone_number || "");
-        setEwalletAccountName(d.ewallet?.account_name || "");
-
-        setQrisEnabled(!!d.qris?.enabled);
+        setPaymentMode(d.payment_mode === "midtrans" ? "midtrans" : "manual");
+        setMidtransReady(Boolean(d.midtrans_ready));
+        setMidtransEnvironment(d.midtrans_environment === "production" ? "production" : "sandbox");
+        setPaymentSettingsLoaded(true);
+        setPaymentSettingsError(null);
+      } else if (!res.success) {
+        setPaymentSettingsError(res.error);
       }
     } catch (err) {
       console.error(err);
+      setPaymentSettingsError("Pengaturan pembayaran belum dapat dimuat.");
     }
   };
 
-  const handleSaveSettings = async () => {
+  const handleSavePaymentMode = async () => {
     setSubmittingSettings(true);
     try {
-      const legacyBankText = bankEnabled
-        ? `Bank ${bankName}\nNo Rek: ${bankAccountNumber}\na/n ${bankAccountName}`
-        : "";
-      const legacyGopayText = ewalletEnabled
-        ? `${ewalletProvider} - ${ewalletPhoneNumber} (a/n ${ewalletAccountName})`
-        : "";
-
-      const res = await api.updateSuperadminPaymentSettings({
-        bank: {
-          enabled: bankEnabled,
-          bank_name: bankName,
-          account_number: bankAccountNumber,
-          account_name: bankAccountName,
-        },
-        ewallet: {
-          enabled: ewalletEnabled,
-          provider: ewalletProvider,
-          phone_number: ewalletPhoneNumber,
-          account_name: ewalletAccountName,
-        },
-        qris: {
-          enabled: qrisEnabled,
-          qris_url: qrisEnabled ? qrisBase64 : null,
-        },
-        bank_transfer: legacyBankText,
-        gopay: legacyGopayText,
-        qris_url: qrisEnabled ? qrisBase64 : null,
-      });
-
-      if (res.success) {
-        toast.success("Pengaturan pembayaran manual berhasil disimpan.");
-        setBankTransferText(legacyBankText);
-        setGopayText(legacyGopayText);
-      } else {
-        const errorMsg = "error" in res ? res.error : "Gagal menyimpan";
-        toast.error("Gagal menyimpan pengaturan: " + errorMsg);
-      }
-    } catch (err) {
-      console.error(err);
-      toast.error("Terjadi kesalahan jaringan.");
+      const result = await api.updateSuperadminPaymentSettings({ payment_mode: paymentMode });
+      if (result.success) toast.success("Metode pembayaran berhasil disimpan.");
+      else toast.error(result.error);
+    } catch {
+      toast.error("Gagal menyimpan metode pembayaran.");
     } finally {
       setSubmittingSettings(false);
     }
-  };
-
-  const handleQrisUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-
-    if (file.size > 2 * 1024 * 1024) {
-      toast.error("Ukuran barcode QRIS maksimal 2MB");
-      return;
-    }
-
-    setQrisFileName(file.name);
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      setQrisBase64(reader.result as string);
-    };
-    reader.readAsDataURL(file);
   };
 
   const handleApproveRequest = (req: any) => {
@@ -794,10 +722,10 @@ export function SuperadminDashboardView() {
       </div>
 
       {/* Tabs Selector */}
-      <div className="flex border-b border-slate-200">
+      <div className="flex overflow-x-auto border-b border-slate-200">
         <button
           onClick={() => setActiveTab("orgs")}
-          className={`px-5 py-3 text-sm font-semibold border-b-2 transition-all ${activeTab === "orgs"
+          className={`shrink-0 px-5 py-3 text-sm font-semibold border-b-2 transition-all ${activeTab === "orgs"
             ? "border-primary text-primary"
             : "border-transparent text-slate-500 hover:text-slate-800"
             }`}
@@ -806,7 +734,7 @@ export function SuperadminDashboardView() {
         </button>
         <button
           onClick={() => setActiveTab("signups")}
-          className={`px-5 py-3 text-sm font-semibold border-b-2 transition-all ${activeTab === "signups"
+          className={`shrink-0 px-5 py-3 text-sm font-semibold border-b-2 transition-all ${activeTab === "signups"
             ? "border-primary text-primary"
             : "border-transparent text-slate-500 hover:text-slate-800"
             }`}
@@ -815,14 +743,43 @@ export function SuperadminDashboardView() {
         </button>
         <button
           onClick={() => setActiveTab("payments")}
-          className={`px-5 py-3 text-sm font-semibold border-b-2 transition-all ${activeTab === "payments"
+          className={`shrink-0 px-5 py-3 text-sm font-semibold border-b-2 transition-all ${activeTab === "payments"
             ? "border-primary text-primary"
             : "border-transparent text-slate-500 hover:text-slate-800"
             }`}
         >
           Verifikasi Pembayaran
         </button>
+        <button
+          onClick={() => setActiveTab("settings")}
+          className={`shrink-0 px-5 py-3 text-sm font-semibold border-b-2 transition-all ${activeTab === "settings" ? "border-primary text-primary" : "border-transparent text-slate-500 hover:text-slate-800"}`}
+        >
+          Metode Pembayaran
+        </button>
       </div>
+
+      {activeTab === "settings" && (
+        <Card className="p-6 max-w-2xl space-y-5">
+          <div>
+            <h3 className="text-lg font-bold text-slate-800">Metode Pembayaran Top-up</h3>
+            <p className="text-sm text-slate-500 mt-1">Pilihan ini berlaku untuk semua instansi. Pembayaran yang sudah dibuat tetap dapat diselesaikan.</p>
+          </div>
+          <fieldset className="space-y-3" disabled={submittingSettings}>
+            <legend className="text-sm font-semibold text-slate-700 mb-2">Alur pembayaran baru</legend>
+            <label className="flex gap-3 rounded-lg border p-4 cursor-pointer">
+              <input type="radio" name="payment-mode" checked={paymentMode === "manual"} onChange={() => setPaymentMode("manual")} />
+              <span><strong className="block">Manual</strong><span className="text-sm text-slate-600">Transfer bank atau QRIS statis, lalu verifikasi bukti oleh superadmin.</span></span>
+            </label>
+            <label className={`flex gap-3 rounded-lg border p-4 ${midtransReady ? "cursor-pointer" : "opacity-60"}`}>
+              <input type="radio" name="payment-mode" checked={paymentMode === "midtrans"} onChange={() => setPaymentMode("midtrans")} disabled={!midtransReady} />
+              <span><strong className="block">Midtrans</strong><span className="text-sm text-slate-600">Pembayaran otomatis melalui Midtrans ({midtransEnvironment}). {midtransReady ? "" : "Server Key, Signature Secret Key, dan URL webhook harus dikonfigurasi di server."}</span></span>
+            </label>
+          </fieldset>
+          {paymentSettingsError && <div role="alert" className="text-sm text-red-700">{paymentSettingsError} <Button type="button" variant="link" onClick={() => void loadSuperadminSettings()}>Coba Lagi</Button></div>}
+          <Button type="button" onClick={() => void handleSavePaymentMode()} disabled={!paymentSettingsLoaded || Boolean(paymentSettingsError) || submittingSettings || (paymentMode === "midtrans" && !midtransReady)}>{submittingSettings ? "Menyimpan…" : "Simpan Metode Pembayaran"}</Button>
+          <p className="text-xs text-slate-500">Gateway lain dapat ditambahkan setelah integrasinya tersedia.</p>
+        </Card>
+      )}
 
       {/* Tab Contents: Orgs List */}
       {activeTab === "orgs" && (
@@ -1116,13 +1073,13 @@ export function SuperadminDashboardView() {
         <Card className="p-6 space-y-6">
           <div className="flex justify-between items-center">
             <div>
-              <h3 className="text-lg font-bold text-slate-800">Verifikasi Pembayaran Manual</h3>
-              <p className="text-xs text-slate-500">Review bukti sebelum menambahkan saldo melalui Billing Core.</p>
+              <h3 className="text-lg font-bold text-slate-800">Pembayaran & Verifikasi</h3>
+              <p className="text-xs text-slate-500">Pembayaran manual diverifikasi di sini. Midtrans dikreditkan otomatis setelah webhook terverifikasi.</p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
               <label htmlFor="payment-status-filter" className="text-xs font-semibold text-slate-600">Status</label>
               <select id="payment-status-filter" value={paymentStatusFilter} onChange={(event) => setPaymentStatusFilter(event.target.value)} className="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs">
-                <option value="submitted">Menunggu Verifikasi</option>
+                <option value="submitted">Menunggu</option>
                 <option value="approved">Disetujui</option>
                 <option value="rejected">Ditolak</option>
                 <option value="draft">Menunggu Bukti</option>

@@ -1819,6 +1819,23 @@ async function getCanonicalTokenPrice(supa: any, orgId: string): Promise<number>
   return requireCanonicalTokenPrice(data.token_price_idr, orgId);
 }
 
+async function getPaymentMode(supa: any): Promise<"manual" | "midtrans"> {
+  const { data, error } = await supa.from("key_info").select("value").eq("key", "payment_settings").maybeSingle();
+  if (error) throw error;
+  return data?.value?.payment_mode === "midtrans" ? "midtrans" : "manual";
+}
+
+function midtransConfigReady(): boolean {
+  const webhookUrl = Deno.env.get("MIDTRANS_WEBHOOK_URL")?.trim();
+  if (!Deno.env.get("MIDTRANS_SERVER_KEY")?.trim() || !Deno.env.get("MIDTRANS_SIGNATURE_SECRET_KEY")?.trim() || !webhookUrl) return false;
+  try {
+    const url = new URL(webhookUrl);
+    return url.protocol === "https:" && url.pathname.endsWith("/functions/v1/midtrans-webhook");
+  } catch {
+    return false;
+  }
+}
+
 async function getCanonicalOrOriginalUsagePrice(
   supa: any,
   orgId: string,
@@ -5068,13 +5085,13 @@ app.get(`${API_PREFIX}/billing/transactions`, requireAuth, async (c) => {
 
     const midtransTxs = (midtransTxRows ?? [])
       .map((r: any) => r.value)
-      .filter((v: any) => v && v.org_id === user.org_id);
+      .filter((v: any) => v && v.org_id === user.org_id && !["settlement", "capture", "success"].includes(v.status));
 
     const mappedMidtrans = midtransTxs.map((tx: any) => {
       let status = "pending";
       if (tx.status === "settlement" || tx.status === "capture" || tx.status === "success") {
         status = "success";
-      } else if (["expire", "cancel", "deny", "failed"].includes(tx.status)) {
+      } else if (["expire", "cancel", "deny", "failure", "failed"].includes(tx.status)) {
         status = "failed";
       }
 
@@ -9064,37 +9081,22 @@ app.post(`${API_PREFIX}/superadmin/users/:userId/resend-verification`, requireAu
 app.post(`${API_PREFIX}/billing/midtrans/create`, requireAuth, async (c) => {
   try {
     const user = c.get("authUser");
-    const { amount, tokens } = await c.req.json();
-
-    if (!tokens || tokens <= 0) {
+    const { tokens } = await c.req.json();
+    if (!Number.isSafeInteger(tokens) || tokens <= 0) {
       return c.json(jsonFail("Jumlah token tidak valid"), 400);
     }
-    if (!amount || amount <= 0) {
-      return c.json(jsonFail("Jumlah nominal pembayaran tidak valid"), 400);
-    }
-
     const supa = sb();
+    if (await getPaymentMode(supa) !== "midtrans") return c.json(jsonFail("Midtrans sedang tidak aktif"), 409);
+    const price = await getCanonicalTokenPrice(supa, user.org_id);
+    const amount = tokens * price;
+    if (!Number.isSafeInteger(amount) || amount <= 0) return c.json(jsonFail("Nominal pembayaran tidak valid"), 400);
 
-    const { data: balance, error: balErr } = await supa
-      .from("billing_balance")
-      .select("token_price_idr")
-      .eq("org_id", user.org_id)
-      .maybeSingle();
-
-    if (balErr) return c.json(jsonFail(balErr.message), 500);
-    const price = Number(balance?.token_price_idr ?? 1500);
-
-    const expectedAmount = tokens * price;
-    if (Math.abs(amount - expectedAmount) > 1000) {
-      return c.json(jsonFail(`Nominal pembayaran tidak sesuai. Diharapkan Rp ${expectedAmount}`), 400);
-    }
-
-    const serverKey = Deno.env.get("MIDTRANS_SERVER_KEY");
+    const serverKey = Deno.env.get("MIDTRANS_SERVER_KEY")?.trim();
     const isProduction = Deno.env.get("MIDTRANS_IS_PRODUCTION") === "true";
-    const webhookUrl = Deno.env.get("MIDTRANS_WEBHOOK_URL");
+    const webhookUrl = Deno.env.get("MIDTRANS_WEBHOOK_URL")?.trim();
 
-    if (!serverKey) {
-      return c.json(jsonFail("Midtrans Server Key belum dikonfigurasi di server"), 500);
+    if (!midtransConfigReady() || !serverKey || !webhookUrl) {
+      return c.json(jsonFail("Konfigurasi Midtrans di server belum lengkap"), 503);
     }
 
     const authHeader = `Basic ${btoa(serverKey + ":")}`;
@@ -9103,7 +9105,7 @@ app.post(`${API_PREFIX}/billing/midtrans/create`, requireAuth, async (c) => {
       ? "https://app.midtrans.com/snap/v1/transactions"
       : "https://app.sandbox.midtrans.com/snap/v1/transactions";
 
-    const orderId = `SIPESA-TX-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
+    const orderId = `SIPESA-TX-${crypto.randomUUID()}`;
 
     const payload = {
       transaction_details: {
@@ -9122,9 +9124,6 @@ app.post(`${API_PREFIX}/billing/midtrans/create`, requireAuth, async (c) => {
         first_name: user.full_name || user.name,
         email: user.email,
       },
-      callbacks: {
-        finish: `https://sipesa.mckuadrat.com/#/billing`,
-      }
     };
 
     const headers: Record<string, string> = {
@@ -9133,23 +9132,7 @@ app.post(`${API_PREFIX}/billing/midtrans/create`, requireAuth, async (c) => {
       "Authorization": authHeader,
     };
 
-    if (webhookUrl) {
-      headers["X-Override-Notification"] = webhookUrl;
-    }
-
-    const midtransRes = await fetch(midtransUrl, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload),
-    });
-
-    if (!midtransRes.ok) {
-      const errText = await midtransRes.text();
-      console.error("Midtrans Snap API Error:", errText);
-      return c.json(jsonFail(`Gagal menghubungi Midtrans: ${errText}`), 500);
-    }
-
-    const midtransData = await midtransRes.json();
+    headers["X-Override-Notification"] = webhookUrl;
 
     const txObj = {
       id: orderId,
@@ -9160,24 +9143,35 @@ app.post(`${API_PREFIX}/billing/midtrans/create`, requireAuth, async (c) => {
       amount_idr: amount,
       status: "pending",
       created_at: new Date().toISOString(),
-      snap_token: midtransData.token,
-      snap_url: midtransData.redirect_url,
     };
-
-    const { error: saveErr } = await supa
-      .from("key_info")
-      .upsert({
-        key: `midtrans_tx:${orderId}`,
-        value: txObj,
-      });
-
+    const { error: saveErr } = await supa.from("key_info").insert({ key: `midtrans_tx:${orderId}`, value: txObj });
     if (saveErr) {
-      console.error("Gagal menyimpan data transaksi midtrans ke key_info:", saveErr);
-      return c.json(jsonFail(saveErr.message), 500);
+      console.error("Gagal menyimpan transaksi Midtrans:", saveErr);
+      return c.json(jsonFail("Gagal menyiapkan transaksi Midtrans"), 500);
     }
 
+    const midtransRes = await fetch(midtransUrl, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+
+    if (!midtransRes.ok) {
+      const errText = await midtransRes.text();
+      console.error(`Midtrans Snap API Error (${midtransRes.status}):`, errText);
+      if (midtransRes.status === 401) {
+        const { error: statusError } = await supa.from("key_info")
+          .update({ value: { ...txObj, status: "failed" } })
+          .eq("key", `midtrans_tx:${orderId}`);
+        if (statusError) console.error("Gagal menandai transaksi Midtrans ditolak:", statusError);
+        return c.json(jsonFail(`Midtrans menolak Server Key ${isProduction ? "Production" : "Sandbox"}. Periksa MIDTRANS_SERVER_KEY di Supabase.`), 502);
+      }
+      return c.json(jsonFail("Gagal membuat pembayaran Midtrans"), 502);
+    }
+
+    const midtransData = await midtransRes.json();
+    if (typeof midtransData?.redirect_url !== "string" || !midtransData.redirect_url) return c.json(jsonFail("Respons Midtrans tidak lengkap"), 502);
     return c.json(jsonOk({
-      token: midtransData.token,
       redirect_url: midtransData.redirect_url,
       order_id: orderId,
     }));
@@ -9367,7 +9361,7 @@ app.get(`${API_PREFIX}/billing/payment-settings`, requireAuth, async (c) => {
       .maybeSingle();
 
     if (error) return c.json(jsonFail(error.message), 500);
-    return c.json(jsonOk(data?.value || { bank_transfer: "", gopay: "", qris_url: "" }));
+    return c.json(jsonOk({ ...(data?.value || {}), payment_mode: data?.value?.payment_mode === "midtrans" ? "midtrans" : "manual" }));
   } catch (e) {
     return c.json(jsonFail(e), 500);
   }
@@ -9413,6 +9407,8 @@ app.get(`${API_PREFIX}/billing/manual-requests`, requireAuth, async (c) => {
 app.post(`${API_PREFIX}/billing/manual-requests`, requireAuth, async (c) => {
   try {
     const user = c.get("authUser");
+    const supa = sb();
+    if (await getPaymentMode(supa) !== "manual") return c.json(jsonFail("Pembayaran manual sedang tidak aktif"), 409);
     const { tokens, destinationId, note } = await c.req.json();
     const requestedTokens = Number(tokens);
 
@@ -9423,7 +9419,6 @@ app.post(`${API_PREFIX}/billing/manual-requests`, requireAuth, async (c) => {
       return c.json(jsonFail("Pilih metode pembayaran"), 400);
     }
 
-    const supa = sb();
     const { data: destination, error: destinationError } = await supa
       .from("payment_destinations")
       .select("id, method, provider_name, account_reference, account_holder, qris_object_path, instructions")
@@ -9683,7 +9678,12 @@ app.get(`${API_PREFIX}/superadmin/payment-settings`, requireAuth, requireSuperad
       .maybeSingle();
 
     if (error) return c.json(jsonFail(error.message), 500);
-    return c.json(jsonOk(data?.value || { bank_transfer: "", gopay: "", qris_url: "" }));
+    return c.json(jsonOk({
+      ...(data?.value || {}),
+      payment_mode: data?.value?.payment_mode === "midtrans" ? "midtrans" : "manual",
+      midtrans_ready: midtransConfigReady(),
+      midtrans_environment: Deno.env.get("MIDTRANS_IS_PRODUCTION") === "true" ? "production" : "sandbox",
+    }));
   } catch (e) {
     return c.json(jsonFail(e), 500);
   }
@@ -9692,14 +9692,22 @@ app.get(`${API_PREFIX}/superadmin/payment-settings`, requireAuth, requireSuperad
 app.put(`${API_PREFIX}/superadmin/payment-settings`, requireAuth, requireSuperadmin, async (c) => {
   try {
     const settings = await c.req.json();
+    if (!settings || typeof settings !== "object" || !["manual", "midtrans"].includes(settings.payment_mode)) {
+      return c.json(jsonFail("Metode pembayaran tidak valid"), 400);
+    }
+    if (settings.payment_mode === "midtrans" && !midtransConfigReady()) {
+      return c.json(jsonFail("Lengkapi Server Key, Signature Secret Key, dan URL webhook Midtrans di server terlebih dahulu"), 400);
+    }
     const supa = sb();
-
+    const { data: current, error: readError } = await supa.from("key_info").select("value").eq("key", "payment_settings").maybeSingle();
+    if (readError) return c.json(jsonFail(readError.message), 500);
+    const nextSettings = { ...(current?.value || {}), payment_mode: settings.payment_mode };
     const { error } = await supa
       .from("key_info")
-      .upsert({ key: "payment_settings", value: settings });
+      .upsert({ key: "payment_settings", value: nextSettings });
 
     if (error) return c.json(jsonFail(error.message), 500);
-    return c.json(jsonOk(settings));
+    return c.json(jsonOk(nextSettings));
   } catch (e) {
     return c.json(jsonFail(e), 500);
   }
@@ -9740,8 +9748,7 @@ app.get(`${API_PREFIX}/superadmin/manual-requests`, requireAuth, requireSuperadm
       }
     }
 
-    // Historical gateway records remain visible for compatibility, but they
-    // are never part of the primary direct-payment approval path.
+    // Gateway transactions are read-only here; only signed notifications credit tokens.
     const { data: midtransData, error: midtransError } = await supa
       .from("key_info")
       .select("key, value")
@@ -9758,22 +9765,22 @@ app.get(`${API_PREFIX}/superadmin/manual-requests`, requireAuth, requireSuperadm
         created_by_email: value.user_email,
         amount_tokens: Number(value.amount_tokens || 0),
         amount_idr: Number(value.amount_idr || 0),
-        payment_method: "Gateway (Legacy)",
+        payment_method: "Midtrans",
         payment_reference: value.order_id || value.id,
         proof_available: false,
         status: ["success", "settlement", "capture"].includes(value.status)
           ? "approved"
-          : ["failed", "expire", "cancel", "deny"].includes(value.status)
+          : ["failed", "failure", "expire", "cancel", "deny"].includes(value.status)
             ? "rejected"
             : "submitted",
         status_label: ["success", "settlement", "capture"].includes(value.status)
           ? "Disetujui"
-          : ["failed", "expire", "cancel", "deny"].includes(value.status)
+          : ["failed", "failure", "expire", "cancel", "deny"].includes(value.status)
             ? "Ditolak"
-            : "Menunggu Verifikasi",
+            : "Menunggu Pembayaran",
         created_at: value.created_at,
         reviewed_at: value.updated_at || value.created_at,
-        reviewed_by: "Sistem gateway legacy",
+        reviewed_by: "Midtrans",
         legacy_gateway: true,
       };
     }).filter((request: any) => statusFilter === "all" || request.status === statusFilter);

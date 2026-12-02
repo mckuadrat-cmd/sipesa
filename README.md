@@ -38,8 +38,8 @@ Aplikasi SIPESA dilengkapi dengan berbagai modul utama untuk operasional bisnis,
 *   Dukungan file media dinamis (Gambar, PDF, Dokumen) dengan *custom variables* untuk tiap penerima.
 *   **Pemantauan Real-time**: Indikator persentase kemajuan pengiriman beserta status pengiriman detail (Sent, Delivered, Read, Failed).
 
-### 7. **Sistem Billing & Token (Midtrans)**
-*   Metode pembayaran otomatis untuk top-up saldo token menggunakan payment gateway **Midtrans** (mendukung virtual account, e-wallet, kartu kredit, dll.).
+### 7. **Sistem Billing & Token**
+*   Superadmin dapat memilih pembayaran manual (transfer bank/QRIS statis dengan verifikasi bukti) atau Midtrans Snap Redirect untuk top-up token. Mode awal adalah manual; Midtrans memerlukan konfigurasi dan pengujian sandbox.
 *   Riwayat transaksi keuangan lengkap (top-up, penyesuaian/adjustment, penggunaan token untuk broadcast, dan pengembalian dana/refund).
 
 ### 8. **Halaman Kepatuhan & Regulasi (Compliance)**
@@ -128,9 +128,18 @@ Pastikan Anda sudah menginstal perangkat lunak berikut di komputer Anda:
     VITE_API_BASE_URL=https://<ref_supabase>.supabase.co/functions/v1/server
     VITE_SUPABASE_URL=https://<ref_supabase>.supabase.co
     VITE_SUPABASE_ANON_KEY=<anon_key_supabase>
-    VITE_MIDTRANS_CLIENT_KEY=<midtrans_client_key_sandbox_atau_production>
-    VITE_MIDTRANS_IS_PRODUCTION=false
     ```
+
+    Untuk mengaktifkan Midtrans, deploy Edge Functions `server` dan `midtrans-webhook`, lalu atur secret berikut di Supabase Edge Functions (bukan di `VITE_` atau bundle frontend):
+
+    ```env
+    MIDTRANS_SERVER_KEY=<server_key>
+    MIDTRANS_SIGNATURE_SECRET_KEY=<signature_secret_key>
+    MIDTRANS_IS_PRODUCTION=false
+    MIDTRANS_WEBHOOK_URL=https://<ref_supabase>.supabase.co/functions/v1/midtrans-webhook
+    ```
+
+    Setelah webhook terpasang, superadmin dapat memilih **Manual** atau **Midtrans** pada tab **Metode Pembayaran**. Mode awal tetap Manual. Uji pembayaran dan pengkreditan token di sandbox sebelum menggunakan kunci production.
 
 4.  **Jalankan Development Server**
     Mulai server pengembangan lokal dengan perintah berikut:
