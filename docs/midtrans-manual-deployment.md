@@ -8,7 +8,7 @@ Jalankan isi `docs/verify-midtrans-reconciliation.sql` di SQL Editor. Baris pert
 
 ## 2. Konfigurasi sebelum deploy
 
-Biarkan pengaturan pembayaran di superadmin pada **manual**. Di Supabase Edge Functions Secrets, biarkan `MIDTRANS_CHECKOUT_ENABLED=false`, `MIDTRANS_PRODUCTION_PUBLIC_CHECKOUT_ENABLED=false`, dan `MIDTRANS_IS_PRODUCTION=false`. Pengaturan ini menutup checkout baru meskipun frontend atau backend baru sudah terpasang. Lihat tabel seluruh secret di `midtrans-production-readiness.md`. Jangan masukkan Server Key atau Signature Secret Key ke variabel `VITE_`.
+Untuk perbaikan regresi Billing pada instalasi Production yang sudah aktif, pertahankan nilai `MIDTRANS_IS_PRODUCTION` dan semua secret yang sedang dipakai. Jangan mengubah mode pembayaran, allowlist penguji, atau membuka checkout publik sebagai bagian dari rilis ini. Jika checkout publik saat ini tertutup, pertahankan `MIDTRANS_PRODUCTION_PUBLIC_CHECKOUT_ENABLED=false`. Lihat tabel seluruh secret di `midtrans-production-readiness.md`. Jangan masukkan Server Key atau Signature Secret Key ke variabel `VITE_`.
 
 ## 3. Deploy Edge Functions
 
@@ -20,6 +20,8 @@ supabase functions deploy server --project-ref gwokwhznesggqoqrzaet --no-verify-
 ```
 
 Jangan memakai `--prune`. Jangan menjalankan `supabase db push`. Setelah deploy, pastikan kedua fungsi aktif dan konfigurasi JWT pada keduanya tetap disabled. URL webhook production untuk Payment Notification URL dashboard Midtrans adalah `https://gwokwhznesggqoqrzaet.supabase.co/functions/v1/midtrans-webhook`. SIPESA juga mengirim `X-Override-Notification` per transaksi.
+
+Untuk perbaikan regresi riwayat Billing, deploy `server` **sebelum** frontend. Webhook tidak berubah pada perbaikan ini, sehingga redeploy webhook hanya diperlukan bila versi yang terpasang belum memuat integrasi sebelumnya. Tidak ada migrasi database baru. Backend baru mempertahankan ledger sebagai bukti kredit dan menyediakan `/billing/midtrans/:orderId/resume` bagi order Redirect lama. Setelah backend aktif, deploy frontend dari commit yang sama. Jangan membuka checkout publik selama pemeriksaan.
 
 ## 4. Build dan deploy frontend
 
@@ -43,8 +45,8 @@ Pastikan domain `https://sipesa.mckuadrat.com/` masih menyajikan SPA. Snap Pop U
 
 ## 5. Pemeriksaan setelah rilis tanpa transaksi nyata
 
-1. Konfirmasi mode superadmin tetap **manual** dan top-up manual tetap dapat dibuka.
-2. Konfirmasi pengguna umum tidak dapat membuat checkout Midtrans. Flag backend `MIDTRANS_CHECKOUT_ENABLED=false` tetap menjadi pengaman utama.
+1. Konfirmasi mode pembayaran dan batasan checkout masih sesuai konfigurasi sebelum rilis; periksa juga riwayat top-up manual.
+2. Konfirmasi pengguna umum tetap tidak dapat membuat checkout Midtrans bila checkout publik memang masih ditutup.
 3. Periksa login, Billing/riwayat, dashboard, dan fitur utama lain pada rilis frontend.
 4. Periksa log Edge Functions untuk error startup atau konfigurasi. Jangan panggil endpoint rekonsiliasi terjadwal selama belum ada kebutuhan uji.
 

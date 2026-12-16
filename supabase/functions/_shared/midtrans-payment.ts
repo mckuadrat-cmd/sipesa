@@ -87,10 +87,21 @@ export function legacyRedirectResumeUnavailable(tx: StoredMidtransPayment): bool
   return tx.status === "pending" && !tx.snap_token && tx.checkout_flow !== "snap_popup";
 }
 
+export function snapSessionCannotPayAfter404(tx: StoredMidtransPayment, now: number): boolean {
+  const created = Date.parse(String(tx.created_at || ""));
+  // Snap tokens have a maximum seven-day lifetime. Use an extra day for
+  // clock drift. Call this only after Get Status 404 and no credit ledger.
+  return tx.status === "pending" && !tx.payment_type && !tx.payment_expires_at &&
+    Number.isFinite(created) && now >= created + 8 * 24 * 60 * 60 * 1000;
+}
+
 export type StoredMidtransPayment = {
   id: string; org_id: string; user_id?: string | null; amount_tokens: number;
   amount_idr: number; status: string; environment?: MidtransEnvironment;
-  billing_ledger_id?: string | null; [key: string]: unknown;
+  billing_ledger_id?: string | null; created_at?: string; snap_token?: string | null;
+  checkout_flow?: string; payment_type?: string | null; va_bank?: string | null;
+  payment_expires_at?: string | null; last_attempt_status?: string | null;
+  [key: string]: unknown;
 };
 
 export type MidtransStatus = {

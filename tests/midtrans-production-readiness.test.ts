@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { paymentCountdown } from "../src/app/lib/midtrans-time.ts";
-import { applyMidtransStatus, buildSnapPayload, canCreateCheckout, checkoutEnabled, checkoutPhase, fetchMidtransStatus, legacyRedirectResumeUnavailable, makeMidtransOrderId, midtransPaymentOutcome, orderEnvironment, parseMidtransExpiry, unsentSnapTokenTimedOut, validReturnUrl } from "../supabase/functions/_shared/midtrans-payment.ts";
+import { buildBillingHistory, effectiveMidtransStatus, matchingMidtransCredit } from "../supabase/functions/_shared/midtrans-history.ts";
+import { applyMidtransStatus, buildSnapPayload, canCreateCheckout, checkoutEnabled, checkoutPhase, fetchMidtransStatus, legacyRedirectResumeUnavailable, makeMidtransOrderId, midtransPaymentOutcome, orderEnvironment, parseMidtransExpiry, snapSessionCannotPayAfter404, unsentSnapTokenTimedOut, validReturnUrl } from "../supabase/functions/_shared/midtrans-payment.ts";
 
 const id = makeMidtransOrderId("production", "12345678-1234-4234-8234-123456789abc");
 const tx = { id, org_id: "org-1", user_id: "user-1", amount_tokens: 100, amount_idr: 110000, status: "pending", environment: "production" as const };
@@ -106,6 +107,43 @@ test("old redirect orders without saved Snap token remain pending for status rev
   assert.equal(unsentSnapTokenTimedOut({ ...oldOrder, created_at: "2026-12-01T00:00:00Z" }, Date.parse("2026-12-16T00:00:00Z")), false);
   assert.equal(legacyRedirectResumeUnavailable({ ...oldOrder, snap_token: "saved-token" }), false);
   assert.equal(legacyRedirectResumeUnavailable({ ...oldOrder, status: "success" }), false);
+});
+
+test("an uncredited session can be released only after a verified 404 and eight days", () => {
+  const created = "2026-12-01T00:00:00Z";
+  const oldOrder = { ...tx, created_at: created, checkout_flow: "redirect" };
+  assert.equal(snapSessionCannotPayAfter404(oldOrder, Date.parse(created) + 7 * 86400_000), false);
+  assert.equal(snapSessionCannotPayAfter404(oldOrder, Date.parse(created) + 8 * 86400_000), true);
+  assert.equal(snapSessionCannotPayAfter404({ ...oldOrder, status: "success" }, Date.parse(created) + 8 * 86400_000), false);
+  assert.equal(snapSessionCannotPayAfter404({ ...oldOrder, payment_type: "gopay" }, Date.parse(created) + 8 * 86400_000), false);
+});
+
+test("verified GoPay ledger remains a single +5 success even when stored order is pending", () => {
+  const oldOrder = { ...tx, amount_tokens: 5, amount_idr: 6250, status: "pending", payment_type: "gopay", checkout_flow: "redirect" };
+  const credit = { id: "ledger-gopay", org_id: tx.org_id, type: "topup", tokens_delta: 5, amount_idr: 6250,
+    provider: "midtrans", external_reference: tx.id, created_at: "2026-12-16T10:00:00Z" };
+  const manual = { id: "ledger-manual", org_id: tx.org_id, type: "topup", tokens_delta: 10, amount_idr: 12500,
+    provider: "manual", external_reference: "manual-1", created_at: "2026-12-15T10:00:00Z" };
+  assert.equal(matchingMidtransCredit(oldOrder, credit), true);
+  assert.equal(effectiveMidtransStatus(oldOrder, credit), "success");
+  const rows = buildBillingHistory([manual, credit], [oldOrder], () => true);
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows.map((row) => row.id), [tx.id, "ledger-manual"]);
+  assert.equal(rows[0].status, "success");
+  assert.equal(rows[0].amount, 5);
+  assert.equal(rows[0].can_resume, false);
+  assert.equal(rows[1].amount, 10);
+});
+
+test("mismatched ledger stays visible without falsely confirming its order", () => {
+  const credit = { id: "ledger-mismatch", org_id: tx.org_id, type: "topup", tokens_delta: 6, amount_idr: 6250,
+    provider: "midtrans", external_reference: tx.id, created_at: "2026-12-16T10:00:00Z" };
+  assert.equal(matchingMidtransCredit(tx, credit), false);
+  assert.equal(effectiveMidtransStatus(tx, credit), "review");
+  const rows = buildBillingHistory([credit], [tx], () => true);
+  assert.equal(rows.length, 2);
+  assert.ok(rows.some((row) => row.id === credit.id));
+  assert.ok(rows.some((row) => row.id === tx.id && row.status === "review"));
 });
 
 test("new production and sandbox orders have separate namespaces; legacy orders are unclassified", () => {

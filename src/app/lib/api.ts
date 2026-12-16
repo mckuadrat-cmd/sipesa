@@ -64,6 +64,7 @@ export type MidtransPayment = {
   current_tokens?: number;
   reused?: boolean;
   legacy_resume_unavailable?: boolean;
+  can_start_new?: boolean;
 };
 export type PaymentSettings = {
   payment_mode: PaymentMode;
@@ -903,6 +904,12 @@ export const api = {
 
   async getMidtransPaymentStatus(orderId: string): Promise<AppResult<MidtransPayment>> {
     const res = await apiFetch<MidtransPayment>(`${API_PREFIX}/billing/midtrans/${encodeURIComponent(orderId)}/status`, { method: "POST" });
+    if (isApiFail(res)) return fail(res.error);
+    return ok(res.data);
+  },
+
+  async resumeMidtransPayment(orderId: string): Promise<AppResult<MidtransPayment>> {
+    const res = await apiFetch<MidtransPayment>(`${API_PREFIX}/billing/midtrans/${encodeURIComponent(orderId)}/resume`, { method: "POST" });
     if (isApiFail(res)) return fail(res.error);
     return ok(res.data);
   },
