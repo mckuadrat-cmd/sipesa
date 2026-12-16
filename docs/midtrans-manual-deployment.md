@@ -23,6 +23,8 @@ Jangan memakai `--prune`. Jangan menjalankan `supabase db push`. Setelah deploy,
 
 Untuk perbaikan regresi riwayat Billing, deploy `server` **sebelum** frontend. Webhook tidak berubah pada perbaikan ini, sehingga redeploy webhook hanya diperlukan bila versi yang terpasang belum memuat integrasi sebelumnya. Tidak ada migrasi database baru. Backend baru mempertahankan ledger sebagai bukti kredit dan menyediakan `/billing/midtrans/:orderId/resume` bagi order Redirect lama. Setelah backend aktif, deploy frontend dari commit yang sama. Jangan membuka checkout publik selama pemeriksaan.
 
+Penyempurnaan pembayaran tertunda juga menambahkan `/billing/midtrans/:orderId/cancel` pada fungsi `server`. Rute ini memeriksa Get Status sebelum memanggil Cancel API Midtrans dan memeriksa ulang hasilnya. Deploy fungsi `server` baru sebelum frontend yang menampilkan tombol **Batalkan**. Tidak ada secret atau migrasi baru; jangan mengubah konfigurasi Production yang sudah berjalan.
+
 ## 4. Build dan deploy frontend
 
 Frontend adalah React/Vite. Platform hosting production tidak dinyatakan pada konfigurasi repository, jadi gunakan mekanisme rilis hosting SIPESA yang sudah dipakai Owner. Set variabel build pada hosting:

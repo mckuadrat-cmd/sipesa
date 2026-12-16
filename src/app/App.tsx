@@ -547,6 +547,7 @@ export default function App() {
               snapSessionExpiresAt: r.snap_session_expires_at,
               lastAttemptStatus: r.last_attempt_status,
               canResume: r.can_resume,
+              canCancel: r.can_cancel,
               legacyResumeUnavailable: r.legacy_resume_unavailable,
             };
           });

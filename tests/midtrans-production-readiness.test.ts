@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { paymentCountdown } from "../src/app/lib/midtrans-time.ts";
 import { buildBillingHistory, effectiveMidtransStatus, matchingMidtransCredit } from "../supabase/functions/_shared/midtrans-history.ts";
-import { applyMidtransStatus, buildSnapPayload, canCreateCheckout, checkoutEnabled, checkoutPhase, fetchMidtransStatus, legacyRedirectResumeUnavailable, makeMidtransOrderId, midtransPaymentOutcome, orderEnvironment, parseMidtransExpiry, snapSessionCannotPayAfter404, unsentSnapTokenTimedOut, validReturnUrl } from "../supabase/functions/_shared/midtrans-payment.ts";
+import { applyMidtransStatus, buildSnapPayload, canCancelMidtransStatus, cancelMidtransTransaction, canCreateCheckout, checkoutEnabled, checkoutPhase, fetchMidtransStatus, legacyRedirectResumeUnavailable, makeMidtransOrderId, midtransPaymentOutcome, orderEnvironment, parseMidtransExpiry, snapSessionCannotPayAfter404, unsentSnapTokenTimedOut, validReturnUrl } from "../supabase/functions/_shared/midtrans-payment.ts";
 
 const id = makeMidtransOrderId("production", "12345678-1234-4234-8234-123456789abc");
 const tx = { id, org_id: "org-1", user_id: "user-1", amount_tokens: 100, amount_idr: 110000, status: "pending", environment: "production" as const };
@@ -132,7 +132,21 @@ test("verified GoPay ledger remains a single +5 success even when stored order i
   assert.equal(rows[0].status, "success");
   assert.equal(rows[0].amount, 5);
   assert.equal(rows[0].can_resume, false);
+  assert.equal(rows[0].can_cancel, false);
   assert.equal(rows[1].amount, 10);
+});
+
+test("pending cancellation is limited to the order owner even when checkout is closed", () => {
+  const rows = buildBillingHistory([], [tx], () => false, (order) => order.user_id === "user-1");
+  assert.equal(rows[0].can_resume, false);
+  assert.equal(rows[0].can_cancel, true);
+  assert.equal(buildBillingHistory([], [tx], () => false, () => false)[0].can_cancel, false);
+});
+
+test("historical Midtrans cancel is shown as cancelled without credit", () => {
+  const cancelled = { ...tx, status: "failed", midtrans_status: "cancel" };
+  assert.equal(effectiveMidtransStatus(cancelled, null), "cancelled");
+  assert.equal(buildBillingHistory([], [cancelled], () => false)[0].status, "cancelled");
 });
 
 test("mismatched ledger stays visible without falsely confirming its order", () => {
@@ -183,13 +197,32 @@ test("failed Snap attempts remain reconcilable; terminal cancellation and expiry
     const store = fakeStore();
     const result = await applyMidtransStatus(store.supa, tx, { ...paid, status_code: "202", transaction_status: status }, "production");
     assert.equal(result.kind, "failed");
-    assert.equal(store.stored.status, status === "expire" ? "expired" : "failed");
+    assert.equal(store.stored.status, status === "expire" ? "expired" : "cancelled");
     assert.equal(store.rpcCalls, 0);
   }
   const store = fakeStore();
   await applyMidtransStatus(store.supa, tx, paid, "production");
   assert.equal((await applyMidtransStatus(store.supa, store.stored, { ...paid, status_code: "202", transaction_status: "expire" }, "production")).kind, "review");
   assert.equal(store.stored.status, "success");
+});
+
+test("cancellation requires a verified pending order and calls the correct Midtrans API", async () => {
+  const pending = { ...paid, status_code: "201", transaction_status: "pending" };
+  assert.equal(canCancelMidtransStatus(pending, tx, "production"), true);
+  assert.equal(canCancelMidtransStatus({ ...pending, gross_amount: "1.00" }, tx, "production"), false);
+  assert.equal(canCancelMidtransStatus({ ...pending, order_id: "other" }, tx, "production"), false);
+  assert.equal(canCancelMidtransStatus(paid, tx, "production"), false);
+  assert.equal(canCancelMidtransStatus(pending, tx, "sandbox"), false);
+  let called = 0;
+  const fetcher = async (url: string, init: RequestInit) => {
+    called++;
+    assert.equal(url, `https://api.midtrans.com/v2/${id}/cancel`);
+    assert.equal(init.method, "POST");
+    assert.match(String((init.headers as Record<string, string>).Authorization), /^Basic /);
+    return new Response(null, { status: 200 });
+  };
+  assert.equal(await cancelMidtransTransaction(id, "production", "test-key", fetcher as typeof fetch), true);
+  assert.equal(called, 1);
 });
 
 test("pending status records actual channel and Midtrans expiry without credit", async () => {

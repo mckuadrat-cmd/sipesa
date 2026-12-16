@@ -49,7 +49,7 @@ export type PaymentDestination = {
 export type PaymentMode = "manual" | "midtrans";
 export type MidtransPayment = {
   order_id: string;
-  status: "pending" | "success" | "failed" | "expired";
+  status: "pending" | "success" | "failed" | "expired" | "cancelled" | "review";
   amount_tokens: number;
   amount_idr: number;
   created_at: string;
@@ -910,6 +910,12 @@ export const api = {
 
   async resumeMidtransPayment(orderId: string): Promise<AppResult<MidtransPayment>> {
     const res = await apiFetch<MidtransPayment>(`${API_PREFIX}/billing/midtrans/${encodeURIComponent(orderId)}/resume`, { method: "POST" });
+    if (isApiFail(res)) return fail(res.error);
+    return ok(res.data);
+  },
+
+  async cancelMidtransPayment(orderId: string): Promise<AppResult<MidtransPayment>> {
+    const res = await apiFetch<MidtransPayment>(`${API_PREFIX}/billing/midtrans/${encodeURIComponent(orderId)}/cancel`, { method: "POST" });
     if (isApiFail(res)) return fail(res.error);
     return ok(res.data);
   },

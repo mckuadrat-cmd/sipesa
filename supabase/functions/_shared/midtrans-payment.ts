@@ -101,6 +101,7 @@ export type StoredMidtransPayment = {
   billing_ledger_id?: string | null; created_at?: string; snap_token?: string | null;
   checkout_flow?: string; payment_type?: string | null; va_bank?: string | null;
   payment_expires_at?: string | null; last_attempt_status?: string | null;
+  midtrans_status?: string | null;
   [key: string]: unknown;
 };
 
@@ -123,6 +124,24 @@ export async function fetchMidtransStatus(
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(`Midtrans Get Status HTTP ${response.status}`);
   return await response.json();
+}
+
+export function canCancelMidtransStatus(status: MidtransStatus, tx: StoredMidtransPayment, environment: MidtransEnvironment): boolean {
+  return !validateMidtransStatus(status, tx, environment) && status.transaction_status === "pending" && status.status_code === "201";
+}
+
+export async function cancelMidtransTransaction(
+  orderId: string, environment: MidtransEnvironment, serverKey: string,
+  fetcher: typeof fetch = fetch,
+): Promise<boolean> {
+  const host = environment === "production" ? "https://api.midtrans.com" : "https://api.sandbox.midtrans.com";
+  const response = await fetcher(`${host}/v2/${encodeURIComponent(orderId)}/cancel`, {
+    method: "POST", headers: { Authorization: `Basic ${btoa(serverKey + ":")}`, Accept: "application/json" },
+    signal: AbortSignal.timeout(8_000),
+  });
+  // A refusal can mean that a payment completed concurrently. The caller
+  // must query Get Status again; neither response changes a local order.
+  return response.ok;
 }
 
 export function validateMidtransStatus(status: MidtransStatus, tx: StoredMidtransPayment, activeEnvironment: MidtransEnvironment): string | null {
@@ -183,7 +202,7 @@ export async function applyMidtransStatus(supa: any, tx: StoredMidtransPayment, 
     return { kind: "attempt_failed" as const };
   }
   if (outcome === "failed" && tx.status === "pending") {
-    const next = { ...tx, ...details, status: status.transaction_status === "expire" ? "expired" : "failed", failed_at: new Date().toISOString() };
+    const next = { ...tx, ...details, status: status.transaction_status === "expire" ? "expired" : status.transaction_status === "cancel" ? "cancelled" : "failed", failed_at: new Date().toISOString() };
     const { error } = await supa.from("key_info").update({ value: next }).eq("key", txKey).filter("value->>status", "eq", "pending");
     if (error) throw error;
   }

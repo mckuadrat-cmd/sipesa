@@ -12,6 +12,7 @@ export type BillingHistoryRow = {
   va_bank?: string | null; payment_expires_at?: string | null;
   snap_session_expires_at?: null; last_attempt_status?: string | null;
   legacy_resume_unavailable?: boolean; can_resume?: boolean;
+  can_cancel?: boolean;
   billing_ledger_id?: string;
 };
 
@@ -25,12 +26,14 @@ export function effectiveMidtransStatus(tx: StoredMidtransPayment, ledger: Billi
   if (matchingMidtransCredit(tx, ledger)) return "success";
   if (ledger?.provider === "midtrans" && ledger.external_reference === tx.id) return "review";
   if (["success", "settlement", "capture"].includes(tx.status)) return "review";
+  if (tx.status === "failed" && tx.midtrans_status === "cancel") return "cancelled";
   return tx.status;
 }
 
 export function buildBillingHistory(
   ledgers: BillingLedger[], orders: StoredMidtransPayment[],
   canResume: (tx: StoredMidtransPayment) => boolean,
+  canCancel: (tx: StoredMidtransPayment) => boolean = canResume,
 ) {
   const ordersById = new Map(orders.map((tx) => [tx.id, tx]));
   const creditByReference = new Map(ledgers.filter((ledger) => ledger.provider === "midtrans" && ledger.external_reference)
@@ -47,6 +50,7 @@ export function buildBillingHistory(
         payment_expires_at: tx.payment_expires_at || null,
         snap_session_expires_at: null, last_attempt_status: null,
         legacy_resume_unavailable: false, can_resume: false,
+        can_cancel: false,
         billing_ledger_id: ledger.id,
       };
     }
@@ -70,6 +74,7 @@ export function buildBillingHistory(
       snap_session_expires_at: null, last_attempt_status: tx.last_attempt_status || null,
       legacy_resume_unavailable: tx.status === "pending" && !tx.snap_token && tx.checkout_flow !== "snap_popup",
       can_resume: !creditByReference.has(tx.id) && tx.status === "pending" && canResume(tx) && orderEnvironment(tx.id) === tx.environment,
+      can_cancel: !creditByReference.has(tx.id) && tx.status === "pending" && canCancel(tx) && orderEnvironment(tx.id) === tx.environment,
     });
   }
   return rows.sort((a, b) => Date.parse(String(b.date)) - Date.parse(String(a.date)));

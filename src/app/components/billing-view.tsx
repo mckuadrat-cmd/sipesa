@@ -30,6 +30,7 @@ type Transaction = {
   snapSessionExpiresAt?: string | null;
   lastAttemptStatus?: string | null;
   canResume?: boolean;
+  canCancel?: boolean;
   legacyResumeUnavailable?: boolean;
 };
 
@@ -56,9 +57,20 @@ function requestBadge(status: ManualPaymentRequest["status"]) {
   }
 }
 
-function paymentChannel(paymentType?: string | null, bank?: string | null) {
+function paymentChannel(paymentType?: string | null, bank?: string | null, unknownLabel = "Belum tersedia") {
   const labels: Record<string, string> = { gopay: "GoPay", qris: "QRIS", bank_transfer: "Virtual Account", echannel: "Mandiri Bill", credit_card: "Kartu", shopeepay: "ShopeePay", cstore: "Gerai Retail", dana: "DANA" };
-  return paymentType ? `${labels[paymentType] || paymentType.replace(/_/g, " ")}${bank ? ` • ${bank.toUpperCase()}` : ""}` : "Belum dipilih";
+  return paymentType ? `${labels[paymentType] || paymentType.replace(/_/g, " ")}${bank ? ` • ${bank.toUpperCase()}` : ""}` : unknownLabel;
+}
+
+function midtransStatusLabel(status?: string) {
+  return status === "success" ? "Berhasil" : status === "pending" ? "Menunggu pembayaran" :
+    status === "expired" ? "Kedaluwarsa" : status === "cancelled" ? "Dibatalkan" :
+    status === "review" ? "Perlu pemeriksaan" : "Gagal";
+}
+
+function midtransStatusBadge(status?: string) {
+  return status === "success" ? "bg-green-600 text-white" : status === "pending" || status === "review" ?
+    "bg-amber-500 text-slate-950" : status === "failed" ? "bg-red-600 text-white" : "bg-slate-500 text-white";
 }
 
 export function BillingView({ billingData, transactions, onUpdate }: BillingViewProps) {
@@ -82,6 +94,8 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
   const [watchOrderId, setWatchOrderId] = useState<string | null>(null);
   const [successPayment, setSuccessPayment] = useState<MidtransPayment | null>(null);
   const [midtransDetail, setMidtransDetail] = useState<Transaction | null>(null);
+  const [cancelOrder, setCancelOrder] = useState<Transaction | null>(null);
+  const [cancelling, setCancelling] = useState(false);
   const reconciledOnOpen = useRef(false);
   const [reconciling, setReconciling] = useState(false);
   const [paymentModeError, setPaymentModeError] = useState<string | null>(null);
@@ -182,7 +196,7 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
             setSuccessPayment(result.data);
             setWatchOrderId(null);
             onUpdateRef.current?.();
-          } else if (result.data.status === "failed" || result.data.status === "expired") {
+          } else if (result.data.status === "failed" || result.data.status === "expired" || result.data.status === "cancelled") {
             sessionStorage.removeItem("sipesa_midtrans_return_order_id");
             setWatchOrderId(null);
             onUpdateRef.current?.();
@@ -270,6 +284,18 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
       releaseSnap();
       setFlowError(error instanceof Error ? error.message : "Gagal membuka pembayaran Midtrans.");
     }
+  };
+
+  const cancelMidtrans = async () => {
+    if (!cancelOrder || cancelling) return;
+    setCancelling(true);
+    const result = await api.cancelMidtransPayment(cancelOrder.id);
+    setCancelling(false);
+    setCancelOrder(null);
+    onUpdate?.();
+    setNotice(result.success
+      ? { title: "Pembayaran Dibatalkan", message: "Pembayaran telah dibatalkan di Midtrans. Anda dapat membuat pembayaran baru." }
+      : { title: "Pembatalan Belum Berhasil", message: result.error });
   };
 
   const beginPayment = async () => {
@@ -408,7 +434,7 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
   };
 
   const history = useMemo(() => {
-    const ledger = transactions.filter((transaction) => transaction.type !== "midtrans" || transaction.status !== "pending").map((transaction) => ({
+    const ledger = transactions.filter((transaction) => transaction.type !== "midtrans" || transaction.status !== "pending" || !transaction.canCancel).map((transaction) => ({
       key: `ledger-${transaction.id}`,
       timestamp: new Date(transaction.date).getTime(),
       kind: "ledger" as const,
@@ -423,7 +449,7 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
     return [...ledger, ...payments].sort((a, b) => b.timestamp - a.timestamp);
   }, [requests, transactions]);
 
-  const pendingMidtrans = useMemo(() => transactions.filter((transaction) => transaction.type === "midtrans" && transaction.status === "pending"), [transactions]);
+  const pendingMidtrans = useMemo(() => transactions.filter((transaction) => transaction.type === "midtrans" && transaction.status === "pending" && transaction.canCancel), [transactions]);
 
   useEffect(() => {
     if (pendingMidtrans.length === 0) return;
@@ -496,15 +522,12 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
             <h3 className="mb-2">Pembayaran Tertunda</h3>
             <div className="space-y-3">{pendingMidtrans.map((tx) => {
               const remaining = paymentCountdown(tx.paymentExpiresAt, now);
-              const timeEnded = remaining === "00:00:00";
-              return <div key={tx.id} className="rounded-lg border border-amber-200 bg-amber-50/50 p-4 space-y-2">
-                <div className="flex flex-wrap justify-between gap-2"><Badge className="bg-amber-500 text-slate-950">Menunggu pembayaran</Badge><span className="text-sm font-semibold">Rp {Number(tx.amount_idr || 0).toLocaleString("id-ID")}</span></div>
-                <p className="text-sm">{tx.amount.toLocaleString("id-ID")} token • {paymentChannel(tx.paymentType, tx.vaBank)}</p>
-                <p className="text-sm text-amber-900">{remaining ? <>Batas pembayaran <strong className="font-mono tabular-nums">{remaining}</strong></> : "Batas pembayaran belum tersedia dari Midtrans. Periksa status untuk pembaruan."}</p>
-                {timeEnded && <p className="text-xs text-amber-800">Batas pembayaran tercapai. Status kedaluwarsa menunggu pemeriksaan backend.</p>}
-                {tx.legacyResumeUnavailable && <p className="text-xs text-amber-800">{tx.canResume ? "Order lama dibuat sebelum Snap Pop Up. Pilih Lanjutkan untuk memeriksa Midtrans dan memulihkan sesi dengan Order ID yang sama jika masih diizinkan." : "Order lama dibuat sebelum Snap Pop Up. Periksa status atau hubungi admin untuk bantuan."}</p>}
-                {tx.lastAttemptStatus && <p className="text-xs text-amber-800">Percobaan terakhir belum berhasil. Anda dapat memilih metode lain jika masih diizinkan Midtrans.</p>}
-                <div className="flex flex-wrap gap-2"><Button type="button" size="sm" disabled={!tx.canResume || !midtransCheckoutEnabled || snapBusy} onClick={() => void resumeMidtrans(tx.id)}>Lanjutkan Pembayaran</Button><Button type="button" size="sm" variant="outline" onClick={() => { void api.getMidtransPaymentStatus(tx.id).then((result) => { if (result.success && result.data.credit_confirmed) setSuccessPayment(result.data); else if (result.success && result.data.can_start_new) setNotice({ title: "Sesi Lama Selesai", message: "Midtrans tidak menemukan transaksi aktif dan masa sesi lama telah lewat. Anda dapat membuat pembayaran baru." }); else if (!result.success) setNotice({ title: "Status Belum Tersedia", message: result.error }); onUpdate?.(); }); }}>Periksa Status</Button><Button type="button" size="sm" variant="ghost" onClick={() => setMidtransDetail(tx)}>Detail</Button></div>
+              return <div key={tx.id} className="rounded-lg border border-slate-200 bg-white p-4 space-y-2">
+                <div className="flex flex-wrap justify-between gap-2"><Badge className={midtransStatusBadge(tx.status)}>{midtransStatusLabel(tx.status)}</Badge><span className="text-sm font-semibold">Rp {Number(tx.amount_idr || 0).toLocaleString("id-ID")}</span></div>
+                <p className="text-sm">{tx.amount.toLocaleString("id-ID")} token</p>
+                <p className="text-sm text-slate-600">{paymentChannel(tx.paymentType, tx.vaBank)}</p>
+                {remaining && <p className="text-sm text-slate-600">Sisa waktu <strong className="font-mono tabular-nums">{remaining}</strong></p>}
+                <div className="flex flex-wrap gap-2"><Button type="button" size="sm" disabled={!tx.canResume || !midtransCheckoutEnabled || snapBusy} onClick={() => void resumeMidtrans(tx.id)}>Bayar</Button><Button type="button" size="sm" variant="outline" onClick={() => { void api.getMidtransPaymentStatus(tx.id).then((result) => { if (result.success && result.data.credit_confirmed) setSuccessPayment(result.data); else if (result.success && result.data.can_start_new) setNotice({ title: "Pembayaran Tidak Aktif", message: "Anda dapat membuat pembayaran baru." }); else if (!result.success) setNotice({ title: "Status Belum Tersedia", message: result.error }); onUpdate?.(); }); }}>Cek Status</Button><Button type="button" size="sm" variant="outline" disabled={!tx.canCancel || cancelling} onClick={() => setCancelOrder(tx)}>Batalkan</Button><Button type="button" size="sm" variant="ghost" onClick={() => setMidtransDetail(tx)}>Detail</Button></div>
               </div>;
             })}</div>
           </section>}
@@ -512,12 +535,12 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
           {requestsError && <div className="mb-3 border border-amber-200 bg-amber-50 rounded-lg p-3 text-sm text-amber-800">{requests.length > 0 ? "Data terakhir ditampilkan. Gagal memperbarui riwayat." : requestsError}<Button type="button" variant="link" className="h-auto px-2" onClick={() => void loadRequests()}>Coba Lagi</Button></div>}
           <div className="space-y-3 max-h-[520px] overflow-y-auto pr-1">
             {requestsLoading && history.length === 0 ? <p className="text-sm text-slate-500 py-10 text-center">Memuat riwayat…</p> : history.length === 0 ? <p className="text-sm text-slate-500 py-10 text-center">Belum ada riwayat pembayaran atau transaksi.</p> : history.map((item) => item.kind === "ledger" ? (
-              <div key={item.key} className="border rounded-lg p-4 flex justify-between gap-3"><div><Badge variant="outline">{item.transaction.type === "midtrans" ? item.transaction.status === "success" ? "Berhasil" : item.transaction.status === "expired" ? "Kedaluwarsa" : item.transaction.status === "review" ? "Perlu pemeriksaan" : "Gagal" : transactionLabel(item.transaction.type)}</Badge><p className="text-sm font-medium mt-2 break-words">{item.transaction.type === "midtrans" ? `${item.transaction.amount.toLocaleString("id-ID")} token • Rp ${Number(item.transaction.amount_idr || 0).toLocaleString("id-ID")}` : item.transaction.description}</p><p className="text-xs text-slate-500">{formatDate(item.transaction.date)}</p>{item.transaction.type === "midtrans" && <><p className="text-xs text-slate-500">{paymentChannel(item.transaction.paymentType, item.transaction.vaBank)}</p><Button type="button" variant="link" size="sm" className="px-0" onClick={() => setMidtransDetail(item.transaction)}>Detail</Button></>}</div><p className="text-sm font-semibold whitespace-nowrap">{item.transaction.type === "midtrans" ? item.transaction.status === "success" ? "+" : "" : item.transaction.type === "usage" ? "-" : "+"}{item.transaction.type === "midtrans" && item.transaction.status !== "success" ? "" : `${Number(item.transaction.amount).toLocaleString("id-ID")} token`}</p></div>
+              <div key={item.key} className="border rounded-lg p-4 flex justify-between gap-3"><div><Badge className={item.transaction.type === "midtrans" ? midtransStatusBadge(item.transaction.status) : item.transaction.type === "topup" ? "bg-green-600 text-white" : "bg-slate-500 text-white"}>{item.transaction.type === "midtrans" ? midtransStatusLabel(item.transaction.status) : transactionLabel(item.transaction.type)}</Badge><p className="text-sm font-medium mt-2 break-words">{item.transaction.type === "midtrans" ? `${item.transaction.amount.toLocaleString("id-ID")} token • Rp ${Number(item.transaction.amount_idr || 0).toLocaleString("id-ID")}` : item.transaction.description}</p><p className="text-xs text-slate-500">{formatDate(item.transaction.date)}</p>{item.transaction.type === "midtrans" && <><p className="text-xs text-slate-500">{paymentChannel(item.transaction.paymentType, item.transaction.vaBank)}</p><Button type="button" variant="link" size="sm" className="px-0" onClick={() => setMidtransDetail(item.transaction)}>Detail</Button></>}</div><p className={`text-sm font-semibold whitespace-nowrap ${(item.transaction.type === "midtrans" && item.transaction.status === "success") || item.transaction.type === "topup" ? "text-green-700" : ""}`}>{item.transaction.type === "midtrans" ? item.transaction.status === "success" ? "+" : "" : item.transaction.type === "usage" ? "-" : "+"}{item.transaction.type === "midtrans" && item.transaction.status !== "success" ? "" : `${Number(item.transaction.amount).toLocaleString("id-ID")} token`}</p></div>
             ) : (
               <div key={item.key} className="border rounded-lg p-4 space-y-3">
                 <div className="flex flex-wrap justify-between gap-2"><Badge className={requestBadge(item.request.status)}>{item.request.status_label}</Badge><span className="text-xs text-slate-500">{formatDate(item.request.created_at)}</span></div>
                 <div className="space-y-1">
-                  <p className="font-semibold">+{item.request.amount_tokens.toLocaleString("id-ID")} token</p>
+                  <p className={`font-semibold ${item.request.status === "approved" ? "text-green-700" : ""}`}>+{item.request.amount_tokens.toLocaleString("id-ID")} token</p>
                   <p className="text-xs text-slate-500">Nominal Top Up: Rp {item.request.base_amount.toLocaleString("id-ID")}</p>
                   {item.request.unique_code != null && <p className="text-xs text-slate-500">Kode Unik: {String(item.request.unique_code).padStart(3, "0")}</p>}
                   <p className="text-sm font-bold text-slate-800">Total Transfer: Rp {item.request.transfer_amount.toLocaleString("id-ID")}</p>
@@ -572,11 +595,12 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
       </AppModal>
 
       <AppModal open={Boolean(notice)} title={notice?.title} onClose={() => setNotice(null)} footer={<div className="flex justify-end"><Button type="button" onClick={() => setNotice(null)}>Tutup</Button></div>}><p className="text-sm text-slate-700">{notice?.message}</p></AppModal>
+      <AppModal open={Boolean(cancelOrder)} title="Batalkan Pembayaran" onClose={() => { if (!cancelling) setCancelOrder(null); }} closeDisabled={cancelling} footer={<div className="flex justify-end gap-2"><Button type="button" variant="outline" disabled={cancelling} onClick={() => setCancelOrder(null)}>Kembali</Button><Button type="button" disabled={cancelling} onClick={() => void cancelMidtrans()}>{cancelling ? "Memeriksa…" : "Batalkan Pembayaran"}</Button></div>}><p className="text-sm text-slate-700">Pembayaran hanya akan dibatalkan jika Midtrans masih mengizinkan. Status akan diperiksa sebelum dan sesudah pembatalan.</p></AppModal>
       <AppModal open={Boolean(successPayment)} title="Pembayaran Berhasil" onClose={() => setSuccessPayment(null)} footer={<div className="flex justify-end"><Button type="button" onClick={() => setSuccessPayment(null)}>Tutup</Button></div>}>
         {successPayment && <div className="space-y-3 text-sm"><p>Backend telah mengonfirmasi pembayaran dan penambahan token.</p><div className="rounded-lg border bg-slate-50 p-4 space-y-2"><p>Nominal pembayaran <strong className="block text-lg">Rp {successPayment.amount_idr.toLocaleString("id-ID")}</strong></p><p>Token ditambahkan <strong className="block text-lg">+{successPayment.amount_tokens.toLocaleString("id-ID")} token</strong></p><p>Saldo token terbaru <strong className="block text-lg">{Number(successPayment.current_tokens || 0).toLocaleString("id-ID")} token</strong></p><p className="text-xs text-slate-600">{paymentChannel(successPayment.payment_type, successPayment.va_bank)}</p></div></div>}
       </AppModal>
       <AppModal open={Boolean(midtransDetail)} title="Detail Pembayaran Midtrans" onClose={() => setMidtransDetail(null)} footer={<div className="flex justify-end"><Button type="button" onClick={() => setMidtransDetail(null)}>Tutup</Button></div>}>
-        {midtransDetail && <div className="space-y-2 text-sm"><p>Status: <strong>{midtransDetail.status === "success" ? "Berhasil" : midtransDetail.status === "expired" ? "Kedaluwarsa" : midtransDetail.status === "failed" ? "Gagal" : midtransDetail.status === "review" ? "Perlu pemeriksaan" : "Menunggu pembayaran"}</strong></p><p>Nominal: <strong>Rp {Number(midtransDetail.amount_idr || 0).toLocaleString("id-ID")}</strong></p><p>Token: <strong>{midtransDetail.amount.toLocaleString("id-ID")}</strong></p><p>Kanal: <strong>{paymentChannel(midtransDetail.paymentType, midtransDetail.vaBank)}</strong></p><p>Dibuat: {formatDate(midtransDetail.date)}</p><p>Batas pembayaran: {midtransDetail.paymentExpiresAt ? formatDate(midtransDetail.paymentExpiresAt) : "Belum tersedia dari Midtrans"}</p><p>Masa sesi Snap: {midtransDetail.snapSessionExpiresAt ? formatDate(midtransDetail.snapSessionExpiresAt) : "Tidak tersedia; berbeda dari batas metode pembayaran"}</p><p className="break-all">Order ID: <span className="font-mono">{midtransDetail.id}</span></p></div>}
+        {midtransDetail && <div className="space-y-2 text-sm"><p>Status: <strong>{midtransStatusLabel(midtransDetail.status)}</strong></p><p>Nominal: <strong>Rp {Number(midtransDetail.amount_idr || 0).toLocaleString("id-ID")}</strong></p><p>Token: <strong>{midtransDetail.amount.toLocaleString("id-ID")}</strong></p><p>Metode: <strong>{paymentChannel(midtransDetail.paymentType, midtransDetail.vaBank)}</strong></p><p>Dibuat: {formatDate(midtransDetail.date)}</p>{midtransDetail.paymentExpiresAt && <p>Batas pembayaran: {formatDate(midtransDetail.paymentExpiresAt)}</p>}<p className="break-all">Nomor transaksi: <span className="font-mono">{midtransDetail.id}</span></p></div>}
       </AppModal>
     </div>
   );

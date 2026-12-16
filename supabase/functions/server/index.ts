@@ -17,7 +17,7 @@ import {
   normalizeIdempotencyKey,
   resolveIdempotencyReplay,
 } from "./broadcast-create-guards.ts";
-import { applyMidtransStatus, buildSnapPayload, canCreateCheckout, checkoutPhase, fetchMidtransStatus, legacyRedirectResumeUnavailable, makeMidtransOrderId, midtransEnvironment, orderEnvironment, snapSessionCannotPayAfter404, unsentSnapTokenTimedOut, validReturnUrl } from "../_shared/midtrans-payment.ts";
+import { applyMidtransStatus, buildSnapPayload, canCancelMidtransStatus, cancelMidtransTransaction, canCreateCheckout, checkoutPhase, fetchMidtransStatus, legacyRedirectResumeUnavailable, makeMidtransOrderId, midtransEnvironment, midtransPaymentOutcome, orderEnvironment, snapSessionCannotPayAfter404, unsentSnapTokenTimedOut, validReturnUrl, validateMidtransStatus } from "../_shared/midtrans-payment.ts";
 import { buildBillingHistory, effectiveMidtransStatus, matchingMidtransCredit } from "../_shared/midtrans-history.ts";
 
 // ===== Helpers =====
@@ -5152,10 +5152,30 @@ app.get(`${API_PREFIX}/billing/transactions`, requireAuth, async (c) => {
       if (creditError) throw creditError;
       for (const ledger of credits ?? []) if (!seenLedgerIds.has(ledger.id)) { ledgers.push(ledger); seenLedgerIds.add(ledger.id); }
     }
+    // Older credited orders may lack a channel in key_info. Resolve the
+    // visible recent ones from authenticated Get Status, not a UI guess.
+    const serverKey = Deno.env.get("MIDTRANS_SERVER_KEY")?.trim();
+    const activeEnvironment = midtransEnvironment(Deno.env.get("MIDTRANS_IS_PRODUCTION"));
+    if (serverKey) {
+      const missingChannels = midtransTxs.filter((tx: any) => !tx.payment_type &&
+        tx.environment === activeEnvironment && orderEnvironment(tx.id) === activeEnvironment &&
+        ledgers.some((ledger: any) => matchingMidtransCredit(tx, ledger)))
+        .sort((a: any, b: any) => String(b.created_at).localeCompare(String(a.created_at))).slice(0, 4);
+      await Promise.all(missingChannels.map(async (tx: any) => {
+          try {
+            const status = await fetchMidtransStatus(tx.id, activeEnvironment, serverKey);
+            if (status && !validateMidtransStatus(status, tx, activeEnvironment) && midtransPaymentOutcome(status) === "paid") {
+              if (typeof status.payment_type === "string") tx.payment_type = status.payment_type.slice(0, 64);
+              if (Array.isArray(status.va_numbers) && typeof status.va_numbers[0]?.bank === "string") tx.va_bank = status.va_numbers[0].bank.slice(0, 32);
+            }
+          } catch (error) { console.warn("Midtrans channel lookup failed", { order_id: tx.id, error: String(error) }); }
+      }));
+    }
     const allTx = buildBillingHistory(ledgers, midtransTxs, (tx: any) =>
       tx.user_id === user.id &&
       tx.environment === midtransEnvironment(Deno.env.get("MIDTRANS_IS_PRODUCTION")) &&
-      midtransCheckoutEnabled(user.auth_user_id) && paymentMode === "midtrans");
+      midtransCheckoutEnabled(user.auth_user_id) && paymentMode === "midtrans",
+      (tx: any) => tx.user_id === user.id && tx.environment === activeEnvironment);
     for (const tx of midtransTxs) {
       if (tx.status === "pending" && ledgers.some((ledger: any) => matchingMidtransCredit(tx, ledger)))
         console.warn("Midtrans order status lags verified ledger", { order_id: tx.id });
@@ -9153,6 +9173,45 @@ app.post(`${API_PREFIX}/billing/midtrans/:orderId/status`, requireAuth, async (c
   } catch (error) {
     console.error("Midtrans order status failed", error);
     return c.json(jsonFail("Status pembayaran belum dapat diperiksa"), 503);
+  }
+});
+
+app.post(`${API_PREFIX}/billing/midtrans/:orderId/cancel`, requireAuth, async (c) => {
+  try {
+    const user = c.get("authUser");
+    const orderId = c.req.param("orderId");
+    const environment = midtransEnvironment(Deno.env.get("MIDTRANS_IS_PRODUCTION"));
+    if (orderEnvironment(orderId) !== environment) return c.json(jsonFail("Pembayaran tidak ditemukan"), 404);
+    const supa = sb();
+    const { data, error } = await supa.from("key_info").select("value").eq("key", `midtrans_tx:${orderId}`).maybeSingle();
+    if (error) throw error;
+    const tx = data?.value;
+    if (!tx || tx.org_id !== user.org_id || tx.user_id !== user.id || tx.environment !== environment) return c.json(jsonFail("Pembayaran tidak ditemukan"), 404);
+    const ledger = await getMidtransCreditEvidence(supa, tx);
+    if (ledger || tx.status !== "pending") return c.json(jsonFail("Pembayaran ini tidak dapat dibatalkan. Periksa status terbaru."), 409);
+    const serverKey = Deno.env.get("MIDTRANS_SERVER_KEY")?.trim();
+    if (!serverKey) return c.json(jsonFail("Status pembayaran belum tersedia"), 503);
+    const before = await fetchMidtransStatus(orderId, environment, serverKey);
+    if (!before) return c.json(jsonFail("Pembayaran belum aktif di Midtrans. Periksa status sebelum membuat pembayaran baru."), 409);
+    if (validateMidtransStatus(before, tx, environment)) return c.json(jsonFail("Data pembayaran perlu diperiksa admin"), 409);
+    if (!canCancelMidtransStatus(before, tx, environment)) {
+      await applyMidtransStatus(supa, tx, before, environment);
+      return c.json(jsonFail("Pembayaran tidak dapat dibatalkan pada status saat ini. Status terbaru telah diperbarui."), 409);
+    }
+    await cancelMidtransTransaction(orderId, environment, serverKey);
+    const after = await fetchMidtransStatus(orderId, environment, serverKey);
+    if (!after || validateMidtransStatus(after, tx, environment)) return c.json(jsonFail("Hasil pembatalan belum dapat diverifikasi. Periksa status lagi."), 503);
+    await applyMidtransStatus(supa, tx, after, environment);
+    const { data: current, error: currentError } = await supa.from("key_info").select("value").eq("key", `midtrans_tx:${orderId}`).single();
+    if (currentError) throw currentError;
+    const currentLedger = await getMidtransCreditEvidence(supa, current.value);
+    const view = midtransPaymentView(current.value, false, currentLedger);
+    if (after.transaction_status !== "cancel" || view.status !== "cancelled")
+      return c.json(jsonFail("Pembatalan belum dikonfirmasi Midtrans. Periksa status terbaru."), 409);
+    return c.json(jsonOk(view));
+  } catch (error) {
+    console.error("Midtrans cancellation failed", error);
+    return c.json(jsonFail("Pembatalan belum dapat dipastikan. Periksa status pembayaran."), 503);
   }
 });
 
