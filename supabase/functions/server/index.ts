@@ -17,7 +17,7 @@ import {
   normalizeIdempotencyKey,
   resolveIdempotencyReplay,
 } from "./broadcast-create-guards.ts";
-import { applyMidtransStatus, buildSnapPayload, canCreateCheckout, checkoutPhase, fetchMidtransStatus, makeMidtransOrderId, midtransEnvironment, orderEnvironment, validReturnUrl } from "../_shared/midtrans-payment.ts";
+import { applyMidtransStatus, buildSnapPayload, canCreateCheckout, checkoutPhase, fetchMidtransStatus, legacyRedirectResumeUnavailable, makeMidtransOrderId, midtransEnvironment, orderEnvironment, unsentSnapTokenTimedOut, validReturnUrl } from "../_shared/midtrans-payment.ts";
 
 // ===== Helpers =====
 function waStatusRank(status?: string | null): number {
@@ -1851,6 +1851,20 @@ function midtransCheckoutEnabled(userId: string): boolean {
   return canCreateCheckout(midtransCheckoutPhase(), userId, Deno.env.get("MIDTRANS_PRODUCTION_TEST_USER_IDS"));
 }
 
+function midtransPaymentView(tx: any, allowToken: boolean) {
+  return {
+    order_id: tx.id, status: tx.status, amount_tokens: tx.amount_tokens,
+    amount_idr: tx.amount_idr, created_at: tx.created_at,
+    payment_expires_at: tx.payment_expires_at || null,
+    snap_session_expires_at: null,
+    payment_type: tx.payment_type || null, va_bank: tx.va_bank || null,
+    last_attempt_status: tx.last_attempt_status || null,
+    legacy_resume_unavailable: legacyRedirectResumeUnavailable(tx),
+    snap_token: allowToken && tx.status === "pending" ? tx.snap_token || null : null,
+    billing_ledger_id: tx.billing_ledger_id || null,
+  };
+}
+
 async function reconcileMidtransOrder(supa: any, tx: any) {
   const environment = midtransEnvironment(Deno.env.get("MIDTRANS_IS_PRODUCTION"));
   if (tx.environment !== environment || orderEnvironment(tx.id) !== environment) return { kind: "skipped_environment" };
@@ -1858,7 +1872,17 @@ async function reconcileMidtransOrder(supa: any, tx: any) {
   const serverKey = Deno.env.get("MIDTRANS_SERVER_KEY")?.trim();
   if (!serverKey) throw new Error("MIDTRANS_SERVER_KEY belum dikonfigurasi");
   const status = await fetchMidtransStatus(tx.id, environment, serverKey);
-  if (!status) return { kind: "pending" };
+  if (!status) {
+    if (unsentSnapTokenTimedOut(tx, Date.now())) {
+      const next = { ...tx, status: "failed", failure_reason: "snap_token_unavailable", failed_at: new Date().toISOString() };
+      const { error } = await supa.from("key_info").update({ value: next }).eq("key", `midtrans_tx:${tx.id}`).filter("value->>status", "eq", "pending");
+      if (error) throw error;
+      return { kind: "failed" };
+    }
+    // Midtrans may return 404 before a payment method is selected. Snap's
+    // page expiry has no webhook, so a 404 alone cannot prove expiry.
+    return { kind: "pending" };
+  }
   return await applyMidtransStatus(supa, tx, status, environment);
 }
 
@@ -5095,7 +5119,20 @@ app.get(`${API_PREFIX}/billing/transactions`, requireAuth, async (c) => {
 
     if (error) return c.json(jsonFail(error.message), 500);
 
-    const mapped = (data ?? []).map((r: any) => ({
+    const environment = midtransEnvironment(Deno.env.get("MIDTRANS_IS_PRODUCTION"));
+    const { data: midtransTxRows, error: midtransError } = await supa
+      .from("key_info")
+      .select("key, value")
+      .like("key", "midtrans_tx:SIPESA-%")
+      .contains("value", { org_id: user.org_id, environment });
+    if (midtransError) throw midtransError;
+
+    const midtransTxs = (midtransTxRows ?? [])
+      .map((r: any) => r.value)
+      .filter((v: any) => v && v.org_id === user.org_id && v.environment === environment && orderEnvironment(v.id) === environment);
+    const paymentMode = await getPaymentMode(supa);
+    const midtransOrderIds = new Set(midtransTxs.map((tx: any) => tx.id));
+    const mapped = (data ?? []).filter((r: any) => r.provider !== "midtrans" || !midtransOrderIds.has(r.external_reference)).map((r: any) => ({
       id: r.id,
       type: r.type,
       amount: Math.abs(Number(r.tokens_delta ?? 0)),
@@ -5103,34 +5140,22 @@ app.get(`${API_PREFIX}/billing/transactions`, requireAuth, async (c) => {
       description: r.description ?? (r.type === "topup" ? "Top-up token" : "Pemakaian token"),
     }));
 
-    // Fetch Midtrans records from key_info
-    const { data: midtransTxRows } = await supa
-      .from("key_info")
-      .select("key, value")
-      .like("key", "midtrans_tx:%");
-
-    const midtransTxs = (midtransTxRows ?? [])
-      .map((r: any) => r.value)
-      .filter((v: any) => v && v.org_id === user.org_id && !["settlement", "capture", "success"].includes(v.status));
-
     const mappedMidtrans = midtransTxs.map((tx: any) => {
-      let status = "pending";
-      if (tx.status === "settlement" || tx.status === "capture" || tx.status === "success") {
-        status = "success";
-      } else if (["expire", "cancel", "deny", "failure", "failed"].includes(tx.status)) {
-        status = "failed";
-      }
-
       return {
         id: tx.id,
         type: "midtrans",
         amount: tx.amount_tokens,
         amount_idr: tx.amount_idr,
         date: tx.created_at,
-        description: `Top-up otomatis (${tx.amount_tokens} token)`,
-        status,
-        snap_token: tx.snap_token,
-        snap_url: tx.snap_url,
+        description: "Top-up Midtrans",
+        status: tx.status,
+        payment_type: tx.payment_type || null,
+        va_bank: tx.va_bank || null,
+        payment_expires_at: tx.payment_expires_at || null,
+        snap_session_expires_at: null,
+        last_attempt_status: tx.last_attempt_status || null,
+        legacy_resume_unavailable: legacyRedirectResumeUnavailable(tx),
+        can_resume: tx.status === "pending" && Boolean(tx.snap_token) && midtransCheckoutEnabled(user.auth_user_id) && paymentMode === "midtrans",
       };
     });
 
@@ -9104,6 +9129,38 @@ app.post(`${API_PREFIX}/superadmin/users/:userId/resend-verification`, requireAu
   }
 });
 
+app.post(`${API_PREFIX}/billing/midtrans/:orderId/status`, requireAuth, async (c) => {
+  try {
+    const user = c.get("authUser");
+    const orderId = c.req.param("orderId");
+    const environment = midtransEnvironment(Deno.env.get("MIDTRANS_IS_PRODUCTION"));
+    if (orderEnvironment(orderId) !== environment) return c.json(jsonFail("Order pembayaran tidak ditemukan"), 404);
+    const supa = sb();
+    const { data, error } = await supa.from("key_info").select("value").eq("key", `midtrans_tx:${orderId}`).maybeSingle();
+    if (error) throw error;
+    const tx = data?.value;
+    if (!tx || tx.org_id !== user.org_id || tx.user_id !== user.id || tx.environment !== environment) return c.json(jsonFail("Order pembayaran tidak ditemukan"), 404);
+    if (tx.status === "pending" || tx.status === "success") await reconcileMidtransOrder(supa, tx);
+    const { data: current, error: currentError } = await supa.from("key_info").select("value").eq("key", `midtrans_tx:${orderId}`).single();
+    if (currentError) throw currentError;
+    const latest = current.value;
+    const { data: balance, error: balanceError } = await supa.from("billing_balance").select("tokens_balance").eq("org_id", user.org_id).single();
+    if (balanceError) throw balanceError;
+    let creditConfirmed = false;
+    if (latest.status === "success" && latest.billing_ledger_id) {
+      const { data: ledger, error: ledgerError } = await supa.from("billing_transactions").select("id")
+        .eq("id", latest.billing_ledger_id).eq("org_id", user.org_id).eq("provider", "midtrans").eq("external_reference", orderId).maybeSingle();
+      if (ledgerError) throw ledgerError;
+      creditConfirmed = Boolean(ledger);
+    }
+    return c.json(jsonOk({ ...midtransPaymentView(latest, midtransCheckoutEnabled(user.auth_user_id) && await getPaymentMode(supa) === "midtrans"),
+      credit_confirmed: creditConfirmed, current_tokens: Number(balance.tokens_balance ?? 0) }));
+  } catch (error) {
+    console.error("Midtrans order status failed", error);
+    return c.json(jsonFail("Status pembayaran belum dapat diperiksa"), 503);
+  }
+});
+
 app.post(`${API_PREFIX}/billing/midtrans/create`, requireAuth, async (c) => {
   try {
     const user = c.get("authUser");
@@ -9114,6 +9171,43 @@ app.post(`${API_PREFIX}/billing/midtrans/create`, requireAuth, async (c) => {
     const supa = sb();
     if (await getPaymentMode(supa) !== "midtrans") return c.json(jsonFail("Midtrans sedang tidak aktif"), 409);
     if (!midtransCheckoutEnabled(user.auth_user_id)) return c.json(jsonFail("Checkout Midtrans belum tersedia untuk akun ini"), 403);
+    const environment = midtransEnvironment(Deno.env.get("MIDTRANS_IS_PRODUCTION"));
+    const lockKey = `midtrans_checkout:${user.auth_user_id}`;
+    const { data: lock, error: lockReadError } = await supa.from("key_info").select("value").eq("key", lockKey).maybeSingle();
+    if (lockReadError) throw lockReadError;
+    if (lock?.value?.order_id) {
+      const { data: lockedOrder, error: lockedError } = await supa.from("key_info").select("value").eq("key", `midtrans_tx:${lock.value.order_id}`).maybeSingle();
+      if (lockedError) throw lockedError;
+      const previous = lockedOrder?.value;
+      if (previous?.user_id === user.id && previous?.org_id === user.org_id && previous?.environment === environment && previous?.status === "pending") {
+        await reconcileMidtransOrder(supa, previous);
+        const { data: refreshed, error: refreshedError } = await supa.from("key_info").select("value").eq("key", `midtrans_tx:${previous.id}`).single();
+        if (refreshedError) throw refreshedError;
+        if (refreshed.value.status === "pending") {
+          if (refreshed.value.snap_token) return c.json(jsonOk({ ...midtransPaymentView(refreshed.value, true), reused: true }));
+          return c.json(jsonFail("Pembayaran sedang disiapkan. Coba lagi sebentar."), 409);
+        }
+      }
+      const { error: unlockError } = await supa.from("key_info").delete().eq("key", lockKey).filter("value->>order_id", "eq", lock.value.order_id);
+      if (unlockError) throw unlockError;
+    }
+    // Include pending orders created by the previous redirect deployment.
+    const { data: pendingRows, error: pendingError } = await supa.from("key_info").select("value")
+      .like("key", "midtrans_tx:SIPESA-%")
+      .contains("value", { org_id: user.org_id, user_id: user.id, environment, status: "pending" });
+    if (pendingError) throw pendingError;
+    const pendingOrder = (pendingRows || []).map((row: any) => row.value)
+      .filter((tx: any) => orderEnvironment(tx.id) === environment)
+      .sort((a: any, b: any) => String(b.created_at).localeCompare(String(a.created_at)))[0];
+    if (pendingOrder) {
+      await reconcileMidtransOrder(supa, pendingOrder);
+      const { data: refreshed, error: refreshedError } = await supa.from("key_info").select("value").eq("key", `midtrans_tx:${pendingOrder.id}`).single();
+      if (refreshedError) throw refreshedError;
+      if (refreshed.value.status === "pending") {
+        if (refreshed.value.snap_token) return c.json(jsonOk({ ...midtransPaymentView(refreshed.value, true), reused: true }));
+        return c.json(jsonFail("Masih ada pembayaran tertunda dari versi sebelumnya. Perbarui statusnya sebelum membuat pembayaran baru."), 409);
+      }
+    }
     const price = await getCanonicalTokenPrice(supa, user.org_id);
     const amount = tokens * price;
     if (!Number.isSafeInteger(amount) || amount <= 0) return c.json(jsonFail("Nominal pembayaran tidak valid"), 400);
@@ -9133,9 +9227,11 @@ app.post(`${API_PREFIX}/billing/midtrans/create`, requireAuth, async (c) => {
       ? "https://app.midtrans.com/snap/v1/transactions"
       : "https://app.sandbox.midtrans.com/snap/v1/transactions";
 
-    const environment = midtransEnvironment(Deno.env.get("MIDTRANS_IS_PRODUCTION"));
     const orderId = makeMidtransOrderId(environment, crypto.randomUUID());
+    const createdAt = new Date();
     const payload = buildSnapPayload({ orderId, amount, tokens, price, name: user.full_name || user.name, email: user.email, returnUrl });
+    const { error: claimError } = await supa.from("key_info").insert({ key: lockKey, value: { order_id: orderId, created_at: createdAt.toISOString() } });
+    if (claimError) return c.json(jsonFail(claimError.code === "23505" ? "Pembayaran sedang disiapkan di sesi lain. Muat ulang untuk melanjutkan." : "Gagal mengunci pembuatan pembayaran"), claimError.code === "23505" ? 409 : 500);
 
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
@@ -9154,12 +9250,14 @@ app.post(`${API_PREFIX}/billing/midtrans/create`, requireAuth, async (c) => {
       amount_idr: amount,
       environment,
       status: "pending",
-      created_at: new Date().toISOString(),
-      next_reconcile_at: new Date().toISOString(),
+      created_at: createdAt.toISOString(),
+      checkout_flow: "snap_popup",
+      next_reconcile_at: createdAt.toISOString(),
     };
     const { error: saveErr } = await supa.from("key_info").insert({ key: `midtrans_tx:${orderId}`, value: txObj });
     if (saveErr) {
       console.error("Gagal menyimpan transaksi Midtrans:", saveErr);
+      await supa.from("key_info").delete().eq("key", lockKey).filter("value->>order_id", "eq", orderId);
       return c.json(jsonFail("Gagal menyiapkan transaksi Midtrans"), 500);
     }
 
@@ -9177,21 +9275,24 @@ app.post(`${API_PREFIX}/billing/midtrans/create`, requireAuth, async (c) => {
           .update({ value: { ...txObj, status: "failed" } })
           .eq("key", `midtrans_tx:${orderId}`);
         if (statusError) console.error("Gagal menandai transaksi Midtrans ditolak:", statusError);
+        await supa.from("key_info").delete().eq("key", lockKey).filter("value->>order_id", "eq", orderId);
         return c.json(jsonFail(`Midtrans menolak Server Key ${isProduction ? "Production" : "Sandbox"}. Periksa MIDTRANS_SERVER_KEY di Supabase.`), 502);
       }
       await supa.from("key_info").update({ value: { ...txObj, status: "failed", failure_reason: "snap_create_failed" } }).eq("key", `midtrans_tx:${orderId}`);
+      await supa.from("key_info").delete().eq("key", lockKey).filter("value->>order_id", "eq", orderId);
       return c.json(jsonFail("Gagal membuat pembayaran Midtrans"), 502);
     }
 
     const midtransData = await midtransRes.json();
-    if (typeof midtransData?.redirect_url !== "string" || !midtransData.redirect_url) {
+    if (typeof midtransData?.token !== "string" || !/^[0-9a-f-]{36}$/i.test(midtransData.token)) {
       await supa.from("key_info").update({ value: { ...txObj, status: "failed", failure_reason: "snap_response_invalid" } }).eq("key", `midtrans_tx:${orderId}`);
+      await supa.from("key_info").delete().eq("key", lockKey).filter("value->>order_id", "eq", orderId);
       return c.json(jsonFail("Respons Midtrans tidak lengkap"), 502);
     }
-    return c.json(jsonOk({
-      redirect_url: midtransData.redirect_url,
-      order_id: orderId,
-    }));
+    const readyOrder = { ...txObj, snap_token: midtransData.token };
+    const { error: tokenSaveError } = await supa.from("key_info").update({ value: readyOrder }).eq("key", `midtrans_tx:${orderId}`);
+    if (tokenSaveError) throw tokenSaveError;
+    return c.json(jsonOk({ ...midtransPaymentView(readyOrder, true), reused: false }));
   } catch (e) {
     return c.json(jsonFail(e), 500);
   }
@@ -9436,7 +9537,7 @@ app.get(`${API_PREFIX}/billing/payment-settings`, requireAuth, async (c) => {
       .maybeSingle();
 
     if (error) return c.json(jsonFail(error.message), 500);
-    return c.json(jsonOk({ ...(data?.value || {}), payment_mode: data?.value?.payment_mode === "midtrans" ? "midtrans" : "manual", midtrans_checkout_enabled: midtransCheckoutEnabled(c.get("authUser").auth_user_id) }));
+    return c.json(jsonOk({ ...(data?.value || {}), payment_mode: data?.value?.payment_mode === "midtrans" ? "midtrans" : "manual", midtrans_checkout_enabled: midtransCheckoutEnabled(c.get("authUser").auth_user_id), midtrans_environment: midtransEnvironment(Deno.env.get("MIDTRANS_IS_PRODUCTION")) }));
   } catch (e) {
     return c.json(jsonFail(e), 500);
   }

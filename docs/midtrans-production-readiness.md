@@ -1,6 +1,6 @@
 # Kesiapan Midtrans Production SIPESA
 
-Status dokumen: implementasi lokal **belum di-deploy**. Owner melaporkan migrasi baru berhasil dijalankan lewat SQL Editor; verifikasi baca saja masih perlu dilakukan. **Belum ada transaksi production dari deployment ini.**
+Status dokumen: Owner melaporkan pembayaran Production telah diuji end to end. Penyempurnaan Snap Pop Up terbaru masih lokal dan belum di-deploy.
 
 ## Prasyarat migrasi pada proyek tertaut
 
@@ -10,7 +10,7 @@ Pemeriksaan 16 Desember 2026 menunjukkan riwayat migrasi remote hanya mencatat `
 
 1. Superadmin memilih mode Midtrans. `MIDTRANS_CHECKOUT_ENABLED` adalah sakelar global. Dalam Production, checkout hanya dapat digunakan UUID akun dalam `MIDTRANS_PRODUCTION_TEST_USER_IDS` sampai Owner mengaktifkan `MIDTRANS_PRODUCTION_PUBLIC_CHECKOUT_ENABLED`.
 2. Backend membuat order baru dengan awalan `SIPESA-PRD-TX-` atau `SIPESA-SBX-TX-`, diikuti UUID v4. Panjang tepat 50 karakter sesuai batas Snap. Order historis `SIPESA-TX-` dan format Production lama 51 karakter tidak memenuhi syarat kredit otomatis pada alur baru.
-3. Snap menerima `callbacks.finish`, `callbacks.error`, dan `gopay.callback_url` dari `MIDTRANS_RETURN_URL`. `X-Override-Notification` tetap dikirim ke webhook SIPESA. Redirect pelanggan hanya membuka Billing; saldo tetap bergantung pada status Midtrans yang terverifikasi.
+3. Snap Pop Up memakai Client Key publik sesuai environment. Snap menerima `callbacks.finish`, `callbacks.error`, dan `gopay.callback_url` dari `MIDTRANS_RETURN_URL`. `X-Override-Notification` tetap dikirim ke webhook SIPESA. Callback GoPay mobile hanya membuka Billing; saldo tetap bergantung pada status Midtrans yang terverifikasi. Countdown hanya menggunakan `expiry_time` metode pembayaran yang dikembalikan Midtrans, bukan perkiraan masa sesi Snap.
 4. Webhook memeriksa signature, lingkungan, order ID, nominal, dan status. Get Status API dapat memproses order tertunda melalui jalur yang sama. RPC `apply_billing_mutation` menjaga perubahan saldo dan ledger tetap atomik serta idempoten berdasarkan `(provider, external_reference)`.
 5. Pengguna dapat meminta rekonsiliasi saat membuka Billing atau menyegarkan riwayat. Scheduler tepercaya dapat memanggil `POST /functions/v1/server/jobs/reconcile-midtrans` dengan header `x-sipesa-midtrans-reconcile-secret`. RPC `claim_midtrans_reconciliation` memilih order due secara atomik, memberi jeda 5 menit sebelum cek ulang, dan mengecualikan order lebih tua dari 14 hari. Maksimal 25 order per panggilan; order baru tidak terhambat oleh order lama yang terus pending.
 

@@ -50,9 +50,14 @@ type Transaction = {
   date: string;
   description: string;
   status?: string;
-  snapToken?: string;
-  snapUrl?: string;
-  amountIdr?: number;
+  amount_idr?: number;
+  paymentType?: string | null;
+  vaBank?: string | null;
+  paymentExpiresAt?: string | null;
+  snapSessionExpiresAt?: string | null;
+  lastAttemptStatus?: string | null;
+  canResume?: boolean;
+  legacyResumeUnavailable?: boolean;
 };
 
 type AppRefreshPlan = {
@@ -535,9 +540,14 @@ export default function App() {
               date: dateIso,
               description,
               status: r.status,
-              snapToken: r.snapToken ?? r.snap_token,
-              snapUrl: r.snapUrl ?? r.snap_url,
-              amountIdr: r.amountIdr ?? r.amount_idr,
+              amount_idr: r.amount_idr,
+              paymentType: r.payment_type,
+              vaBank: r.va_bank,
+              paymentExpiresAt: r.payment_expires_at,
+              snapSessionExpiresAt: r.snap_session_expires_at,
+              lastAttemptStatus: r.last_attempt_status,
+              canResume: r.can_resume,
+              legacyResumeUnavailable: r.legacy_resume_unavailable,
             };
           });
 

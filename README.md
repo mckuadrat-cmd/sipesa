@@ -39,7 +39,7 @@ Aplikasi SIPESA dilengkapi dengan berbagai modul utama untuk operasional bisnis,
 *   **Pemantauan Real-time**: Indikator persentase kemajuan pengiriman beserta status pengiriman detail (Sent, Delivered, Read, Failed).
 
 ### 7. **Sistem Billing & Token**
-*   Superadmin dapat memilih pembayaran manual (transfer bank/QRIS statis dengan verifikasi bukti) atau Midtrans Snap Redirect untuk top-up token. Mode awal adalah manual; Midtrans memerlukan konfigurasi dan pengujian sandbox.
+*   Superadmin dapat memilih pembayaran manual (transfer bank/QRIS statis dengan verifikasi bukti) atau Midtrans Snap Pop Up untuk top-up token. Checkout Midtrans tetap mengikuti pembatasan akun penguji dan sakelar server.
 *   Riwayat transaksi keuangan lengkap (top-up, penyesuaian/adjustment, penggunaan token untuk broadcast, dan pengembalian dana/refund).
 
 ### 8. **Halaman Kepatuhan & Regulasi (Compliance)**
@@ -128,6 +128,7 @@ Pastikan Anda sudah menginstal perangkat lunak berikut di komputer Anda:
     VITE_API_BASE_URL=https://<ref_supabase>.supabase.co/functions/v1/server
     VITE_SUPABASE_URL=https://<ref_supabase>.supabase.co
     VITE_SUPABASE_ANON_KEY=<anon_key_supabase>
+    VITE_MIDTRANS_CLIENT_KEY=<client_key_midtrans_sesuai_environment>
     ```
 
     Untuk mengaktifkan Midtrans, deploy Edge Functions `server` dan `midtrans-webhook`, lalu atur secret berikut di Supabase Edge Functions (bukan di `VITE_` atau bundle frontend):

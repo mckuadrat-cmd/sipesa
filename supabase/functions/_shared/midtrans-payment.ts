@@ -67,6 +67,26 @@ export function buildSnapPayload(input: {
   };
 }
 
+export function parseMidtransExpiry(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const match = value.match(/^(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d)(?: ([+-]\d{4}))?$/);
+  if (!match) return null;
+  const offset = match[3] ?? "+0700";
+  const iso = `${match[1]}T${match[2]}${offset.slice(0, 3)}:${offset.slice(3)}`;
+  const time = new Date(iso);
+  return Number.isNaN(time.getTime()) ? null : time.toISOString();
+}
+
+export function unsentSnapTokenTimedOut(tx: StoredMidtransPayment, now: number): boolean {
+  const created = Date.parse(String(tx.created_at || ""));
+  return tx.status === "pending" && tx.checkout_flow === "snap_popup" && !tx.snap_token &&
+    Number.isFinite(created) && now >= created + 120_000;
+}
+
+export function legacyRedirectResumeUnavailable(tx: StoredMidtransPayment): boolean {
+  return tx.status === "pending" && !tx.snap_token && tx.checkout_flow !== "snap_popup";
+}
+
 export type StoredMidtransPayment = {
   id: string; org_id: string; user_id?: string | null; amount_tokens: number;
   amount_idr: number; status: string; environment?: MidtransEnvironment;
@@ -75,7 +95,8 @@ export type StoredMidtransPayment = {
 
 export type MidtransStatus = {
   order_id?: unknown; status_code?: unknown; gross_amount?: unknown;
-  transaction_status?: unknown; fraud_status?: unknown;
+  transaction_status?: unknown; fraud_status?: unknown; payment_type?: unknown;
+  expiry_time?: unknown; va_numbers?: unknown; permata_va_number?: unknown;
 };
 
 export async function fetchMidtransStatus(
@@ -120,6 +141,10 @@ export async function applyMidtransStatus(supa: any, tx: StoredMidtransPayment, 
   if (invalid) return { kind: "invalid" as const, reason: invalid };
   const outcome = midtransPaymentOutcome(status);
   const txKey = `midtrans_tx:${tx.id}`;
+  const paymentType = typeof status.payment_type === "string" ? status.payment_type.slice(0, 64) : tx.payment_type;
+  const vaBank = Array.isArray(status.va_numbers) && typeof status.va_numbers[0]?.bank === "string" ? status.va_numbers[0].bank.slice(0, 32) : tx.va_bank;
+  const paymentExpiry = parseMidtransExpiry(status.expiry_time) ?? tx.payment_expires_at;
+  const details = { payment_type: paymentType, va_bank: vaBank, payment_expires_at: paymentExpiry, midtrans_status: status.transaction_status };
   if (outcome === "paid") {
     // The database RPC holds the balance row lock and has a unique
     // (provider, external_reference) constraint. Both callers can race safely.
@@ -133,7 +158,7 @@ export async function applyMidtransStatus(supa: any, tx: StoredMidtransPayment, 
       p_floor_at_zero: false,
     });
     if (error) throw error;
-    const next = { ...tx, status: "success", settled_at: tx.settled_at || new Date().toISOString(), billing_ledger_id: mutation?.ledger_id || tx.billing_ledger_id || null };
+    const next = { ...tx, ...details, status: "success", settled_at: tx.settled_at || new Date().toISOString(), billing_ledger_id: mutation?.ledger_id || tx.billing_ledger_id || null };
     const { error: saveError } = await supa.from("key_info").update({ value: next }).eq("key", txKey);
     if (saveError) throw saveError;
     return { kind: mutation?.applied ? "credited" as const : "duplicate" as const, ledgerId: mutation?.ledger_id || null };
@@ -142,11 +167,17 @@ export async function applyMidtransStatus(supa: any, tx: StoredMidtransPayment, 
   // Snap can report a denied attempt followed by a successful attempt under
   // the same order ID. Keep it eligible for Get Status reconciliation.
   if (outcome === "failed" && ["deny", "failure"].includes(String(status.transaction_status))) {
+    const { error } = await supa.from("key_info").update({ value: { ...tx, ...details, last_attempt_status: status.transaction_status } }).eq("key", txKey).filter("value->>status", "eq", "pending");
+    if (error) throw error;
     return { kind: "attempt_failed" as const };
   }
   if (outcome === "failed" && tx.status === "pending") {
-    const next = { ...tx, status: "failed", failed_at: new Date().toISOString() };
+    const next = { ...tx, ...details, status: status.transaction_status === "expire" ? "expired" : "failed", failed_at: new Date().toISOString() };
     const { error } = await supa.from("key_info").update({ value: next }).eq("key", txKey).filter("value->>status", "eq", "pending");
+    if (error) throw error;
+  }
+  if (outcome === "pending" && tx.status === "pending") {
+    const { error } = await supa.from("key_info").update({ value: { ...tx, ...details } }).eq("key", txKey).filter("value->>status", "eq", "pending");
     if (error) throw error;
   }
   return { kind: outcome };

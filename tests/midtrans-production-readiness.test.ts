@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyMidtransStatus, buildSnapPayload, canCreateCheckout, checkoutEnabled, checkoutPhase, fetchMidtransStatus, makeMidtransOrderId, midtransPaymentOutcome, orderEnvironment, validReturnUrl } from "../supabase/functions/_shared/midtrans-payment.ts";
+import { paymentCountdown } from "../src/app/lib/midtrans-time.ts";
+import { applyMidtransStatus, buildSnapPayload, canCreateCheckout, checkoutEnabled, checkoutPhase, fetchMidtransStatus, legacyRedirectResumeUnavailable, makeMidtransOrderId, midtransPaymentOutcome, orderEnvironment, parseMidtransExpiry, unsentSnapTokenTimedOut, validReturnUrl } from "../supabase/functions/_shared/midtrans-payment.ts";
 
 const id = makeMidtransOrderId("production", "12345678-1234-4234-8234-123456789abc");
 const tx = { id, org_id: "org-1", user_id: "user-1", amount_tokens: 100, amount_idr: 110000, status: "pending", environment: "production" as const };
@@ -72,6 +73,41 @@ test("Snap checkout uses per-transaction return URLs and a GoPay callback", () =
   assert.deepEqual(payload.gopay, { enable_callback: true, callback_url: url });
 });
 
+test("Snap keeps dashboard session and channel expiry rules separate", () => {
+  const payload = buildSnapPayload({ orderId: id, amount: 110000, tokens: 100, price: 1100, name: "A", email: "a@example.com", returnUrl: "https://sipesa.example.com/?midtrans_return=1" });
+  assert.equal("expiry" in payload, false);
+  assert.equal("page_expiry" in payload, false);
+  assert.equal(parseMidtransExpiry("2026-12-17 10:04:05"), "2026-12-17T03:04:05.000Z");
+  assert.equal(parseMidtransExpiry("2026-12-17 10:04:05 +0700"), "2026-12-17T03:04:05.000Z");
+  assert.equal(parseMidtransExpiry("untrusted date"), null);
+});
+
+test("countdown only uses an actual method expiry and persists across reload time calculations", () => {
+  const expires = "2026-12-17T03:04:05.000Z";
+  assert.equal(paymentCountdown(null, Date.parse(expires) - 10_000), null);
+  assert.equal(paymentCountdown("invalid", Date.parse(expires) - 10_000), null);
+  assert.equal(paymentCountdown(expires, Date.parse(expires) - 3_661_000), "01:01:01");
+  assert.equal(paymentCountdown(expires, Date.parse(expires) - 1_000), "00:00:01");
+  assert.equal(paymentCountdown(expires, Date.parse(expires) + 1_000), "00:00:00");
+});
+
+test("an undelivered new Snap token can be retried only after status 404 and timeout", () => {
+  const created = "2026-12-16T03:04:05.000Z";
+  const order = { ...tx, created_at: created, checkout_flow: "snap_popup" };
+  assert.equal(unsentSnapTokenTimedOut(order, Date.parse(created) + 119_999), false);
+  assert.equal(unsentSnapTokenTimedOut(order, Date.parse(created) + 120_000), true);
+  assert.equal(unsentSnapTokenTimedOut({ ...order, snap_token: "token" }, Date.parse(created) + 120_000), false);
+  assert.equal(unsentSnapTokenTimedOut({ ...order, checkout_flow: "redirect" }, Date.parse(created) + 120_000), false);
+});
+
+test("old redirect orders without saved Snap token remain pending for status review", () => {
+  const oldOrder = { ...tx, checkout_flow: "redirect" };
+  assert.equal(legacyRedirectResumeUnavailable(oldOrder), true);
+  assert.equal(unsentSnapTokenTimedOut({ ...oldOrder, created_at: "2026-12-01T00:00:00Z" }, Date.parse("2026-12-16T00:00:00Z")), false);
+  assert.equal(legacyRedirectResumeUnavailable({ ...oldOrder, snap_token: "saved-token" }), false);
+  assert.equal(legacyRedirectResumeUnavailable({ ...oldOrder, status: "success" }), false);
+});
+
 test("new production and sandbox orders have separate namespaces; legacy orders are unclassified", () => {
   assert.equal(orderEnvironment(id), "production");
   assert.equal(orderEnvironment(makeMidtransOrderId("sandbox", "12345678-1234-4234-8234-123456789abc")), "sandbox");
@@ -109,13 +145,23 @@ test("failed Snap attempts remain reconcilable; terminal cancellation and expiry
     const store = fakeStore();
     const result = await applyMidtransStatus(store.supa, tx, { ...paid, status_code: "202", transaction_status: status }, "production");
     assert.equal(result.kind, "failed");
-    assert.equal(store.stored.status, "failed");
+    assert.equal(store.stored.status, status === "expire" ? "expired" : "failed");
     assert.equal(store.rpcCalls, 0);
   }
   const store = fakeStore();
   await applyMidtransStatus(store.supa, tx, paid, "production");
   assert.equal((await applyMidtransStatus(store.supa, store.stored, { ...paid, status_code: "202", transaction_status: "expire" }, "production")).kind, "review");
   assert.equal(store.stored.status, "success");
+});
+
+test("pending status records actual channel and Midtrans expiry without credit", async () => {
+  const store = fakeStore();
+  const result = await applyMidtransStatus(store.supa, tx, { ...paid, status_code: "201", transaction_status: "pending", payment_type: "bank_transfer", va_numbers: [{ bank: "bca" }], expiry_time: "2026-12-17 10:04:05 +0700" }, "production");
+  assert.equal(result.kind, "pending");
+  assert.equal(store.stored.payment_type, "bank_transfer");
+  assert.equal(store.stored.va_bank, "bca");
+  assert.equal(store.stored.payment_expires_at, "2026-12-17T03:04:05.000Z");
+  assert.equal(store.rpcCalls, 0);
 });
 
 test("pending and fraud challenge never credit", () => {

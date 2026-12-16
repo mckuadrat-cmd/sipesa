@@ -47,6 +47,24 @@ export type PaymentDestination = {
 };
 
 export type PaymentMode = "manual" | "midtrans";
+export type MidtransPayment = {
+  order_id: string;
+  status: "pending" | "success" | "failed" | "expired";
+  amount_tokens: number;
+  amount_idr: number;
+  created_at: string;
+  payment_expires_at: string | null;
+  snap_session_expires_at: string | null;
+  payment_type: string | null;
+  va_bank: string | null;
+  last_attempt_status: string | null;
+  snap_token: string | null;
+  billing_ledger_id: string | null;
+  credit_confirmed?: boolean;
+  current_tokens?: number;
+  reused?: boolean;
+  legacy_resume_unavailable?: boolean;
+};
 export type PaymentSettings = {
   payment_mode: PaymentMode;
   midtrans_ready?: boolean;
@@ -873,12 +891,18 @@ export const api = {
     return fail("Top-up saldo langsung tidak tersedia. Buat permintaan pembayaran terlebih dahulu.");
   },
 
-  async createMidtransPayment(tokens: number): Promise<AppResult<{ redirect_url: string; order_id: string }>> {
+  async createMidtransPayment(tokens: number): Promise<AppResult<MidtransPayment>> {
     const res = await apiFetch<any>(`${API_PREFIX}/billing/midtrans/create`, {
       method: "POST",
       body: JSON.stringify({ tokens }),
     });
 
+    if (isApiFail(res)) return fail(res.error);
+    return ok(res.data);
+  },
+
+  async getMidtransPaymentStatus(orderId: string): Promise<AppResult<MidtransPayment>> {
+    const res = await apiFetch<MidtransPayment>(`${API_PREFIX}/billing/midtrans/${encodeURIComponent(orderId)}/status`, { method: "POST" });
     if (isApiFail(res)) return fail(res.error);
     return ok(res.data);
   },

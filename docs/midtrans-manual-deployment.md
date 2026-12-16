@@ -29,6 +29,7 @@ Frontend adalah React/Vite. Platform hosting production tidak dinyatakan pada ko
 VITE_API_BASE_URL=https://gwokwhznesggqoqrzaet.supabase.co/functions/v1/server
 VITE_SUPABASE_URL=https://gwokwhznesggqoqrzaet.supabase.co
 VITE_SUPABASE_ANON_KEY=<publishable/anon key dari proyek Supabase yang sama>
+VITE_MIDTRANS_CLIENT_KEY=<Client Key Midtrans Production atau Sandbox sesuai MIDTRANS_IS_PRODUCTION>
 ```
 
 Jalankan build dari commit yang sama dengan Edge Functions, lalu unggah direktori `dist/` atau gunakan pipeline hosting yang membangunnya dari commit tersebut:
@@ -38,7 +39,7 @@ npm ci
 npm run build
 ```
 
-Pastikan domain `https://sipesa.mckuadrat.com/` masih menyajikan SPA dan redirect `/?midtrans_return=1` memuat Billing (`#/billing`). Parameter redirect tidak menjadi bukti pembayaran; saldo diperbarui setelah webhook atau Get Status tervalidasi.
+Pastikan domain `https://sipesa.mckuadrat.com/` masih menyajikan SPA. Snap Pop Up menggunakan Snap.js sesuai environment; callback GoPay di perangkat mobile dapat kembali lewat `/?midtrans_return=1` ke Billing (`#/billing`). Parameter redirect tidak menjadi bukti pembayaran; saldo diperbarui setelah webhook atau Get Status tervalidasi. Countdown pembayaran hanya muncul jika Midtrans mengirim `expiry_time` untuk metode yang dipilih. Masa sesi Snap dapat berbeda dan tidak digunakan sebagai asumsi batas pembayaran.
 
 ## 5. Pemeriksaan setelah rilis tanpa transaksi nyata
 
