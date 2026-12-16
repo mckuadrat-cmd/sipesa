@@ -17,6 +17,7 @@ import {
   normalizeIdempotencyKey,
   resolveIdempotencyReplay,
 } from "./broadcast-create-guards.ts";
+import { applyMidtransStatus, buildSnapPayload, canCreateCheckout, checkoutPhase, fetchMidtransStatus, makeMidtransOrderId, midtransEnvironment, orderEnvironment, validReturnUrl } from "../_shared/midtrans-payment.ts";
 
 // ===== Helpers =====
 function waStatusRank(status?: string | null): number {
@@ -1827,13 +1828,38 @@ async function getPaymentMode(supa: any): Promise<"manual" | "midtrans"> {
 
 function midtransConfigReady(): boolean {
   const webhookUrl = Deno.env.get("MIDTRANS_WEBHOOK_URL")?.trim();
-  if (!Deno.env.get("MIDTRANS_SERVER_KEY")?.trim() || !Deno.env.get("MIDTRANS_SIGNATURE_SECRET_KEY")?.trim() || !webhookUrl) return false;
+  if (!Deno.env.get("MIDTRANS_SERVER_KEY")?.trim() || !Deno.env.get("MIDTRANS_SIGNATURE_SECRET_KEY")?.trim() || !webhookUrl || !validReturnUrl(Deno.env.get("MIDTRANS_RETURN_URL"))) return false;
   try {
     const url = new URL(webhookUrl);
-    return url.protocol === "https:" && url.pathname.endsWith("/functions/v1/midtrans-webhook");
+    const supabaseUrl = new URL(Deno.env.get("SUPABASE_URL") || "");
+    return url.protocol === "https:" && url.origin === supabaseUrl.origin && url.pathname === "/functions/v1/midtrans-webhook" && !url.search && !url.hash;
   } catch {
     return false;
   }
+}
+
+function midtransCheckoutPhase() {
+  return checkoutPhase({
+    enabled: Deno.env.get("MIDTRANS_CHECKOUT_ENABLED"),
+    configReady: midtransConfigReady(),
+    environment: midtransEnvironment(Deno.env.get("MIDTRANS_IS_PRODUCTION")),
+    publicEnabled: Deno.env.get("MIDTRANS_PRODUCTION_PUBLIC_CHECKOUT_ENABLED"),
+  });
+}
+
+function midtransCheckoutEnabled(userId: string): boolean {
+  return canCreateCheckout(midtransCheckoutPhase(), userId, Deno.env.get("MIDTRANS_PRODUCTION_TEST_USER_IDS"));
+}
+
+async function reconcileMidtransOrder(supa: any, tx: any) {
+  const environment = midtransEnvironment(Deno.env.get("MIDTRANS_IS_PRODUCTION"));
+  if (tx.environment !== environment || orderEnvironment(tx.id) !== environment) return { kind: "skipped_environment" };
+  if (tx.status !== "pending" && tx.status !== "success") return { kind: "skipped_status" };
+  const serverKey = Deno.env.get("MIDTRANS_SERVER_KEY")?.trim();
+  if (!serverKey) throw new Error("MIDTRANS_SERVER_KEY belum dikonfigurasi");
+  const status = await fetchMidtransStatus(tx.id, environment, serverKey);
+  if (!status) return { kind: "pending" };
+  return await applyMidtransStatus(supa, tx, status, environment);
 }
 
 async function getCanonicalOrOriginalUsagePrice(
@@ -9087,6 +9113,7 @@ app.post(`${API_PREFIX}/billing/midtrans/create`, requireAuth, async (c) => {
     }
     const supa = sb();
     if (await getPaymentMode(supa) !== "midtrans") return c.json(jsonFail("Midtrans sedang tidak aktif"), 409);
+    if (!midtransCheckoutEnabled(user.auth_user_id)) return c.json(jsonFail("Checkout Midtrans belum tersedia untuk akun ini"), 403);
     const price = await getCanonicalTokenPrice(supa, user.org_id);
     const amount = tokens * price;
     if (!Number.isSafeInteger(amount) || amount <= 0) return c.json(jsonFail("Nominal pembayaran tidak valid"), 400);
@@ -9094,8 +9121,9 @@ app.post(`${API_PREFIX}/billing/midtrans/create`, requireAuth, async (c) => {
     const serverKey = Deno.env.get("MIDTRANS_SERVER_KEY")?.trim();
     const isProduction = Deno.env.get("MIDTRANS_IS_PRODUCTION") === "true";
     const webhookUrl = Deno.env.get("MIDTRANS_WEBHOOK_URL")?.trim();
+    const returnUrl = validReturnUrl(Deno.env.get("MIDTRANS_RETURN_URL"));
 
-    if (!midtransConfigReady() || !serverKey || !webhookUrl) {
+    if (!midtransConfigReady() || !serverKey || !webhookUrl || !returnUrl) {
       return c.json(jsonFail("Konfigurasi Midtrans di server belum lengkap"), 503);
     }
 
@@ -9105,26 +9133,9 @@ app.post(`${API_PREFIX}/billing/midtrans/create`, requireAuth, async (c) => {
       ? "https://app.midtrans.com/snap/v1/transactions"
       : "https://app.sandbox.midtrans.com/snap/v1/transactions";
 
-    const orderId = `SIPESA-TX-${crypto.randomUUID()}`;
-
-    const payload = {
-      transaction_details: {
-        order_id: orderId,
-        gross_amount: amount,
-      },
-      item_details: [
-        {
-          id: `token-${tokens}`,
-          price: price,
-          quantity: tokens,
-          name: `${tokens} Saldo Token SIPESA`,
-        }
-      ],
-      customer_details: {
-        first_name: user.full_name || user.name,
-        email: user.email,
-      },
-    };
+    const environment = midtransEnvironment(Deno.env.get("MIDTRANS_IS_PRODUCTION"));
+    const orderId = makeMidtransOrderId(environment, crypto.randomUUID());
+    const payload = buildSnapPayload({ orderId, amount, tokens, price, name: user.full_name || user.name, email: user.email, returnUrl });
 
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
@@ -9141,8 +9152,10 @@ app.post(`${API_PREFIX}/billing/midtrans/create`, requireAuth, async (c) => {
       user_email: user.email,
       amount_tokens: tokens,
       amount_idr: amount,
+      environment,
       status: "pending",
       created_at: new Date().toISOString(),
+      next_reconcile_at: new Date().toISOString(),
     };
     const { error: saveErr } = await supa.from("key_info").insert({ key: `midtrans_tx:${orderId}`, value: txObj });
     if (saveErr) {
@@ -9166,17 +9179,79 @@ app.post(`${API_PREFIX}/billing/midtrans/create`, requireAuth, async (c) => {
         if (statusError) console.error("Gagal menandai transaksi Midtrans ditolak:", statusError);
         return c.json(jsonFail(`Midtrans menolak Server Key ${isProduction ? "Production" : "Sandbox"}. Periksa MIDTRANS_SERVER_KEY di Supabase.`), 502);
       }
+      await supa.from("key_info").update({ value: { ...txObj, status: "failed", failure_reason: "snap_create_failed" } }).eq("key", `midtrans_tx:${orderId}`);
       return c.json(jsonFail("Gagal membuat pembayaran Midtrans"), 502);
     }
 
     const midtransData = await midtransRes.json();
-    if (typeof midtransData?.redirect_url !== "string" || !midtransData.redirect_url) return c.json(jsonFail("Respons Midtrans tidak lengkap"), 502);
+    if (typeof midtransData?.redirect_url !== "string" || !midtransData.redirect_url) {
+      await supa.from("key_info").update({ value: { ...txObj, status: "failed", failure_reason: "snap_response_invalid" } }).eq("key", `midtrans_tx:${orderId}`);
+      return c.json(jsonFail("Respons Midtrans tidak lengkap"), 502);
+    }
     return c.json(jsonOk({
       redirect_url: midtransData.redirect_url,
       order_id: orderId,
     }));
   } catch (e) {
     return c.json(jsonFail(e), 500);
+  }
+});
+
+app.post(`${API_PREFIX}/billing/midtrans/reconcile`, requireAuth, async (c) => {
+  try {
+    const user = c.get("authUser");
+    const supa = sb();
+    const environment = midtransEnvironment(Deno.env.get("MIDTRANS_IS_PRODUCTION"));
+    const { data, error } = await supa.rpc("claim_midtrans_reconciliation", {
+      p_environment: environment, p_org_id: user.org_id, p_limit: 5, p_lease_seconds: 300,
+    });
+    if (error) throw error;
+    const pending = (data ?? []).map((row: any) => row.order_record)
+      .filter((tx: any) => tx?.org_id === user.org_id && tx?.environment === environment && orderEnvironment(tx.id) === environment && tx.status === "pending");
+    const results = await Promise.all(pending.map(async (tx: any) => {
+      try { return { order_id: tx.id, ...(await reconcileMidtransOrder(supa, tx)) }; }
+      catch (error) { console.error("Midtrans user reconciliation failed", { order_id: tx.id, error: String(error) }); return { order_id: tx.id, kind: "error" }; }
+    }));
+    return c.json(jsonOk({ checked: results.length, credited: results.filter((r: any) => r.kind === "credited").length, results }));
+  } catch (error) {
+    console.error("Midtrans reconciliation failed", error);
+    return c.json(jsonFail("Rekonsiliasi pembayaran belum dapat dilakukan"), 500);
+  }
+});
+
+app.post(`${API_PREFIX}/jobs/reconcile-midtrans`, async (c) => {
+  const configured = Deno.env.get("MIDTRANS_RECONCILE_SECRET")?.trim();
+  const provided = c.req.header("x-sipesa-midtrans-reconcile-secret") || "";
+  if (!configured || !provided || provided !== configured) return c.json(jsonFail("Unauthorized"), 401);
+  try {
+    const supa = sb();
+    const environment = midtransEnvironment(Deno.env.get("MIDTRANS_IS_PRODUCTION"));
+    const { data, error } = await supa.rpc("claim_midtrans_reconciliation", {
+      p_environment: environment, p_org_id: null, p_limit: 25, p_lease_seconds: 300,
+    });
+    if (error) throw error;
+    const pending = (data ?? []).map((row: any) => row.order_record)
+      .filter((tx: any) => tx?.environment === environment && orderEnvironment(tx.id) === environment && tx.status === "pending");
+    const counts = { checked: 0, credited: 0, failed: 0, errors: 0 };
+    for (let offset = 0; offset < pending.length; offset += 5) {
+      const results = await Promise.all(pending.slice(offset, offset + 5).map(async (tx: any) => {
+        try { return { order_id: tx.id, ...(await reconcileMidtransOrder(supa, tx)) }; }
+        catch (error) { console.error("Midtrans scheduled reconciliation failed", { order_id: tx.id, error: String(error) }); return { order_id: tx.id, kind: "error" }; }
+      }));
+      for (const result of results) {
+        counts.checked++;
+        if (result.kind === "credited") counts.credited++;
+        if (result.kind === "failed") counts.failed++;
+        if (result.kind === "error" || result.kind === "invalid") {
+          counts.errors++;
+          if (result.kind === "invalid") console.error("Midtrans status mismatch", { order_id: result.order_id, reason: result.reason });
+        }
+      }
+    }
+    return c.json(jsonOk(counts));
+  } catch (error) {
+    console.error("Midtrans scheduled reconciliation failed", error);
+    return c.json(jsonFail("Rekonsiliasi pembayaran belum dapat dilakukan"), 500);
   }
 });
 
@@ -9361,7 +9436,7 @@ app.get(`${API_PREFIX}/billing/payment-settings`, requireAuth, async (c) => {
       .maybeSingle();
 
     if (error) return c.json(jsonFail(error.message), 500);
-    return c.json(jsonOk({ ...(data?.value || {}), payment_mode: data?.value?.payment_mode === "midtrans" ? "midtrans" : "manual" }));
+    return c.json(jsonOk({ ...(data?.value || {}), payment_mode: data?.value?.payment_mode === "midtrans" ? "midtrans" : "manual", midtrans_checkout_enabled: midtransCheckoutEnabled(c.get("authUser").auth_user_id) }));
   } catch (e) {
     return c.json(jsonFail(e), 500);
   }
@@ -9682,6 +9757,8 @@ app.get(`${API_PREFIX}/superadmin/payment-settings`, requireAuth, requireSuperad
       ...(data?.value || {}),
       payment_mode: data?.value?.payment_mode === "midtrans" ? "midtrans" : "manual",
       midtrans_ready: midtransConfigReady(),
+      midtrans_checkout_enabled: midtransCheckoutPhase() !== "closed",
+      midtrans_checkout_phase: midtransCheckoutPhase(),
       midtrans_environment: Deno.env.get("MIDTRANS_IS_PRODUCTION") === "true" ? "production" : "sandbox",
     }));
   } catch (e) {
@@ -9696,7 +9773,7 @@ app.put(`${API_PREFIX}/superadmin/payment-settings`, requireAuth, requireSuperad
       return c.json(jsonFail("Metode pembayaran tidak valid"), 400);
     }
     if (settings.payment_mode === "midtrans" && !midtransConfigReady()) {
-      return c.json(jsonFail("Lengkapi Server Key, Signature Secret Key, dan URL webhook Midtrans di server terlebih dahulu"), 400);
+      return c.json(jsonFail("Lengkapi Server Key, Signature Secret Key, URL webhook, dan URL kembali Midtrans di server terlebih dahulu"), 400);
     }
     const supa = sb();
     const { data: current, error: readError } = await supa.from("key_info").select("value").eq("key", "payment_settings").maybeSingle();

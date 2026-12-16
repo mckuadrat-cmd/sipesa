@@ -50,6 +50,8 @@ export type PaymentMode = "manual" | "midtrans";
 export type PaymentSettings = {
   payment_mode: PaymentMode;
   midtrans_ready?: boolean;
+  midtrans_checkout_enabled?: boolean;
+  midtrans_checkout_phase?: "closed" | "sandbox" | "test" | "public";
   midtrans_environment?: "sandbox" | "production";
 };
 
@@ -877,6 +879,12 @@ export const api = {
       body: JSON.stringify({ tokens }),
     });
 
+    if (isApiFail(res)) return fail(res.error);
+    return ok(res.data);
+  },
+
+  async reconcileMidtransPayments(): Promise<AppResult<{ checked: number; credited: number }>> {
+    const res = await apiFetch<{ checked: number; credited: number }>(`${API_PREFIX}/billing/midtrans/reconcile`, { method: "POST" });
     if (isApiFail(res)) return fail(res.error);
     return ok(res.data);
   },

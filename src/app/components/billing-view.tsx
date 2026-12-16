@@ -58,6 +58,9 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
 
   const [topupAmount, setTopupAmount] = useState("");
   const [paymentMode, setPaymentMode] = useState<PaymentMode | null>(null);
+  const [midtransCheckoutEnabled, setMidtransCheckoutEnabled] = useState(false);
+  const reconciledOnOpen = useRef(false);
+  const [reconciling, setReconciling] = useState(false);
   const [paymentModeError, setPaymentModeError] = useState<string | null>(null);
   const [destinations, setDestinations] = useState<PaymentDestination[]>([]);
   const [destinationsLoading, setDestinationsLoading] = useState(true);
@@ -83,6 +86,7 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
     const result = await api.getPaymentSettings();
     if (result.success) {
       setPaymentMode(result.data.payment_mode === "midtrans" ? "midtrans" : "manual");
+      setMidtransCheckoutEnabled(Boolean(result.data.midtrans_checkout_enabled));
       setPaymentModeError(null);
     } else {
       setPaymentMode(null);
@@ -126,6 +130,15 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
   }, [loadPaymentMode, loadDestinations, loadRequests]);
 
   useEffect(() => {
+    if (paymentMode !== "midtrans" || reconciledOnOpen.current) return;
+    reconciledOnOpen.current = true;
+    setReconciling(true);
+    void api.reconcileMidtransPayments().then((result) => {
+      if (result.success && result.data.credited > 0) onUpdate?.();
+    }).finally(() => setReconciling(false));
+  }, [paymentMode, onUpdate]);
+
+  useEffect(() => {
     const destination = draft?.destination;
     if (!flowOpen || !destination?.has_qris) {
       setQrisUrl((current) => {
@@ -162,6 +175,7 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
       return;
     }
     if (paymentMode === "midtrans") {
+      if (!midtransCheckoutEnabled) { setFlowError("Checkout Midtrans sedang ditutup sementara."); return; }
       if (mutation) return;
       setMutation("create");
       setFlowError(null);
@@ -352,13 +366,14 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
             ))}
           </fieldset>}
           {paymentModeError && <div role="alert" className="text-sm text-red-700 mb-3">Gagal memuat metode pembayaran. <Button type="button" variant="link" onClick={() => void loadPaymentMode()}>Coba Lagi</Button></div>}
+          {paymentMode === "midtrans" && !midtransCheckoutEnabled && <p role="status" className="text-sm text-amber-800 mb-3">Checkout Midtrans sedang ditutup sementara selama persiapan pembayaran.</p>}
           {flowError && !flowOpen && <p role="alert" className="text-sm text-red-700 mb-3">{flowError}</p>}
-          <Button type="button" onClick={() => void beginPayment()} disabled={!amountIsValid || !paymentMode || (paymentMode === "manual" && !selectedDestination) || Boolean(mutation)} className="w-full">{mutation === "create" ? "Membuat Pembayaran…" : "Lanjutkan Pembayaran"}</Button>
+          <Button type="button" onClick={() => void beginPayment()} disabled={!amountIsValid || !paymentMode || (paymentMode === "midtrans" && !midtransCheckoutEnabled) || (paymentMode === "manual" && !selectedDestination) || Boolean(mutation)} className="w-full">{mutation === "create" ? "Membuat Pembayaran…" : "Lanjutkan Pembayaran"}</Button>
           {paymentMode === "manual" && !selectedDestination && !destinationsLoading && destinations.length > 0 && <p className="text-xs text-slate-500 mt-2">Pilih metode pembayaran untuk melanjutkan.</p>}
         </Card>
 
         <Card className="p-5 sm:p-6 min-w-0">
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3 mb-4"><div className="flex items-center gap-2"><History className="w-5 h-5 text-primary" aria-hidden="true" /><h3>Riwayat</h3></div><Button type="button" variant="ghost" size="sm" onClick={() => void refreshRequests()} aria-label="Perbarui riwayat pembayaran"><RefreshCw className="w-4 h-4" aria-hidden="true" /></Button></div>
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-3 mb-4"><div className="flex items-center gap-2"><History className="w-5 h-5 text-primary" aria-hidden="true" /><h3>Riwayat</h3></div><Button type="button" variant="ghost" size="sm" disabled={reconciling} onClick={() => { void refreshRequests(); if (paymentMode === "midtrans") { setReconciling(true); void api.reconcileMidtransPayments().then((result) => { if (result.success) onUpdate?.(); }).finally(() => setReconciling(false)); } }} aria-label="Perbarui riwayat pembayaran"><RefreshCw className="w-4 h-4" aria-hidden="true" /></Button></div>
           {requestsError && <div className="mb-3 border border-amber-200 bg-amber-50 rounded-lg p-3 text-sm text-amber-800">{requests.length > 0 ? "Data terakhir ditampilkan. Gagal memperbarui riwayat." : requestsError}<Button type="button" variant="link" className="h-auto px-2" onClick={() => void loadRequests()}>Coba Lagi</Button></div>}
           <div className="space-y-3 max-h-[520px] overflow-y-auto pr-1">
             {requestsLoading && history.length === 0 ? <p className="text-sm text-slate-500 py-10 text-center">Memuat riwayat…</p> : history.length === 0 ? <p className="text-sm text-slate-500 py-10 text-center">Belum ada riwayat pembayaran atau transaksi.</p> : history.map((item) => item.kind === "ledger" ? (

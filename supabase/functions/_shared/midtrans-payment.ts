@@ -1,0 +1,153 @@
+export type MidtransEnvironment = "sandbox" | "production";
+
+export function midtransEnvironment(value: string | undefined): MidtransEnvironment {
+  return value === "true" ? "production" : "sandbox";
+}
+
+export function checkoutEnabled(flag: string | undefined, configReady: boolean): boolean {
+  return flag === "true" && configReady;
+}
+
+export type MidtransCheckoutPhase = "closed" | "sandbox" | "test" | "public";
+
+export function checkoutPhase(input: { enabled?: string; configReady: boolean; environment: MidtransEnvironment; publicEnabled?: string }): MidtransCheckoutPhase {
+  if (!checkoutEnabled(input.enabled, input.configReady)) return "closed";
+  if (input.environment === "sandbox") return "sandbox";
+  return input.publicEnabled === "true" ? "public" : "test";
+}
+
+export function canCreateCheckout(phase: MidtransCheckoutPhase, userId: string, testUserIds?: string): boolean {
+  if (phase === "closed") return false;
+  if (phase === "sandbox" || phase === "public") return true;
+  const normalized = userId.toLowerCase();
+  return /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(normalized) &&
+    (testUserIds || "").split(",").some((id) => id.trim().toLowerCase() === normalized);
+}
+
+const uuidPattern = "[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
+const productionOrderPattern = new RegExp(`^SIPESA-PRD-TX-${uuidPattern}$`, "i");
+const sandboxOrderPattern = new RegExp(`^SIPESA-SBX-TX-${uuidPattern}$`, "i");
+
+export function makeMidtransOrderId(environment: MidtransEnvironment, uuid: string): string {
+  const id = `SIPESA-${environment === "production" ? "PRD" : "SBX"}-TX-${uuid}`;
+  if (id.length > 50 || orderEnvironment(id) !== environment) throw new Error("Midtrans order ID invalid or exceeds 50 characters");
+  return id;
+}
+
+export function orderEnvironment(orderId: unknown): MidtransEnvironment | null {
+  if (typeof orderId !== "string") return null;
+  if (orderId.length > 50) return null;
+  if (productionOrderPattern.test(orderId)) return "production";
+  if (sandboxOrderPattern.test(orderId)) return "sandbox";
+  return null;
+}
+
+export function validReturnUrl(value: string | undefined): string | null {
+  if (!value) return null;
+  try {
+    const url = new URL(value.trim());
+    if (url.protocol !== "https:" || !url.hostname || url.username || url.password || url.hash || url.searchParams.get("midtrans_return") !== "1" || url.searchParams.has("result")) return null;
+    return url.toString();
+  } catch {
+    return null;
+  }
+}
+
+export function buildSnapPayload(input: {
+  orderId: string; amount: number; tokens: number; price: number;
+  name: string; email: string; returnUrl: string;
+}) {
+  if (orderEnvironment(input.orderId) === null) throw new Error("Midtrans order ID must be valid and at most 50 characters");
+  return {
+    transaction_details: { order_id: input.orderId, gross_amount: input.amount },
+    item_details: [{ id: `token-${input.tokens}`, price: input.price, quantity: input.tokens, name: `${input.tokens} Saldo Token SIPESA` }],
+    customer_details: { first_name: input.name, email: input.email },
+    callbacks: { finish: input.returnUrl, error: input.returnUrl },
+    gopay: { enable_callback: true, callback_url: input.returnUrl },
+  };
+}
+
+export type StoredMidtransPayment = {
+  id: string; org_id: string; user_id?: string | null; amount_tokens: number;
+  amount_idr: number; status: string; environment?: MidtransEnvironment;
+  billing_ledger_id?: string | null; [key: string]: unknown;
+};
+
+export type MidtransStatus = {
+  order_id?: unknown; status_code?: unknown; gross_amount?: unknown;
+  transaction_status?: unknown; fraud_status?: unknown;
+};
+
+export async function fetchMidtransStatus(
+  orderId: string, environment: MidtransEnvironment, serverKey: string,
+  fetcher: typeof fetch = fetch,
+): Promise<MidtransStatus | null> {
+  const host = environment === "production" ? "https://api.midtrans.com" : "https://api.sandbox.midtrans.com";
+  const response = await fetcher(`${host}/v2/${encodeURIComponent(orderId)}/status`, {
+    headers: { Authorization: `Basic ${btoa(serverKey + ":")}`, Accept: "application/json" },
+    signal: AbortSignal.timeout(8_000),
+  });
+  // Snap may return 404 before the customer selects a payment method.
+  if (response.status === 404) return null;
+  if (!response.ok) throw new Error(`Midtrans Get Status HTTP ${response.status}`);
+  return await response.json();
+}
+
+export function validateMidtransStatus(status: MidtransStatus, tx: StoredMidtransPayment, activeEnvironment: MidtransEnvironment): string | null {
+  if (tx.environment !== activeEnvironment || orderEnvironment(tx.id) !== activeEnvironment) return "environment_mismatch";
+  if (status.order_id !== tx.id) return "order_mismatch";
+  const amount = status.gross_amount;
+  if (typeof amount !== "string" && typeof amount !== "number") return "amount_missing";
+  if (!/^[0-9]+(?:\.0{1,2})?$/.test(String(amount)) || Number(amount) !== tx.amount_idr) return "amount_mismatch";
+  if (!Number.isSafeInteger(tx.amount_tokens) || tx.amount_tokens <= 0 || !Number.isSafeInteger(tx.amount_idr) || tx.amount_idr <= 0) return "stored_payment_invalid";
+  if (typeof status.status_code !== "string" || typeof status.transaction_status !== "string") return "status_invalid";
+  return null;
+}
+
+export function midtransPaymentOutcome(status: MidtransStatus): "paid" | "failed" | "pending" | "review" {
+  // Midtrans: for both settlement and capture, fraud_status must be accept
+  // when present; some payment methods omit it entirely.
+  if (status.status_code === "200" && (status.fraud_status == null || status.fraud_status === "accept") &&
+      (status.transaction_status === "settlement" || status.transaction_status === "capture")) return "paid";
+  if (["deny", "cancel", "expire", "failure"].includes(String(status.transaction_status))) return "failed";
+  if (["pending", "authorize", "capture"].includes(String(status.transaction_status))) return "pending";
+  return "review";
+}
+
+// Shared by signed webhooks and authenticated Midtrans Get Status responses.
+export async function applyMidtransStatus(supa: any, tx: StoredMidtransPayment, status: MidtransStatus, activeEnvironment: MidtransEnvironment) {
+  const invalid = validateMidtransStatus(status, tx, activeEnvironment);
+  if (invalid) return { kind: "invalid" as const, reason: invalid };
+  const outcome = midtransPaymentOutcome(status);
+  const txKey = `midtrans_tx:${tx.id}`;
+  if (outcome === "paid") {
+    // The database RPC holds the balance row lock and has a unique
+    // (provider, external_reference) constraint. Both callers can race safely.
+    const { data: mutation, error } = await supa.rpc("apply_billing_mutation", {
+      p_org_id: tx.org_id, p_token_delta: tx.amount_tokens,
+      p_transaction_type: "topup", p_amount_idr: tx.amount_idr,
+      p_description: `Top-up otomatis (${tx.amount_tokens} token) - Order ID: ${tx.id}`,
+      p_ref_type: "midtrans", p_ref_id: null, p_actor_user_id: tx.user_id || null,
+      p_provider: "midtrans", p_external_reference: tx.id,
+      p_metadata: { environment: activeEnvironment, transaction_status: status.transaction_status, fraud_status: status.fraud_status || null },
+      p_floor_at_zero: false,
+    });
+    if (error) throw error;
+    const next = { ...tx, status: "success", settled_at: tx.settled_at || new Date().toISOString(), billing_ledger_id: mutation?.ledger_id || tx.billing_ledger_id || null };
+    const { error: saveError } = await supa.from("key_info").update({ value: next }).eq("key", txKey);
+    if (saveError) throw saveError;
+    return { kind: mutation?.applied ? "credited" as const : "duplicate" as const, ledgerId: mutation?.ledger_id || null };
+  }
+  if (tx.status === "success") return { kind: outcome === "failed" ? "review" as const : "duplicate" as const };
+  // Snap can report a denied attempt followed by a successful attempt under
+  // the same order ID. Keep it eligible for Get Status reconciliation.
+  if (outcome === "failed" && ["deny", "failure"].includes(String(status.transaction_status))) {
+    return { kind: "attempt_failed" as const };
+  }
+  if (outcome === "failed" && tx.status === "pending") {
+    const next = { ...tx, status: "failed", failed_at: new Date().toISOString() };
+    const { error } = await supa.from("key_info").update({ value: next }).eq("key", txKey).filter("value->>status", "eq", "pending");
+    if (error) throw error;
+  }
+  return { kind: outcome };
+}

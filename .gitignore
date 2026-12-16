@@ -18,6 +18,10 @@ Thumbs.db
 coverage/
 *.tsbuildinfo
 
+# Reviewer credentials are delivered as a local PDF, never committed.
+/output/pdf/akun-reviewer-midtrans-sipesa.pdf
+/output/backups/
+
 # Temporary root-level audit/checkpoint artifacts (official migrations live
 # under supabase/migrations/ and are intentionally not ignored).
 /AUDIT_*.md

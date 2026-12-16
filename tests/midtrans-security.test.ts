@@ -23,6 +23,9 @@ test("Midtrans credit requires the stored order, exact amount, and a paid status
   assert.equal(matchesStoredPayment("another-order", "150000.00", stored), false);
   assert.equal(isPaidNotification("200", "settlement", "accept"), true);
   assert.equal(isPaidNotification("200", "capture", "accept"), true);
+  assert.equal(isPaidNotification("200", "capture"), true);
+  assert.equal(isPaidNotification("200", "settlement"), true);
+  assert.equal(isPaidNotification("200", "settlement", "challenge"), false);
   assert.equal(isPaidNotification("200", "pending", "accept"), false);
   assert.equal(isPaidNotification("200", "capture", "deny"), false);
   assert.equal(isPaidNotification("201", "settlement", "accept"), false);

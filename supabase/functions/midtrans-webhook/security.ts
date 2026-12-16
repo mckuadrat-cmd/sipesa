@@ -9,7 +9,10 @@ export async function verifyMidtransSignature(
   const data = new TextEncoder().encode(orderId + statusCode + grossAmount + secret);
   const hash = await crypto.subtle.digest("SHA-512", data);
   const expected = Array.from(new Uint8Array(hash), (byte) => byte.toString(16).padStart(2, "0")).join("");
-  return expected === signature.toLowerCase();
+  const received = signature.toLowerCase();
+  let difference = 0;
+  for (let i = 0; i < expected.length; i++) difference |= expected.charCodeAt(i) ^ received.charCodeAt(i);
+  return difference === 0;
 }
 
 export function matchesStoredPayment(orderId: string, grossAmount: string, stored: { id?: unknown; amount_idr?: unknown } | null): boolean {
@@ -18,6 +21,6 @@ export function matchesStoredPayment(orderId: string, grossAmount: string, store
 }
 
 export function isPaidNotification(statusCode: string, transactionStatus: string, fraudStatus?: string | null): boolean {
-  return statusCode === "200" && fraudStatus !== "deny" &&
-    (transactionStatus === "settlement" || (transactionStatus === "capture" && (fraudStatus === "accept" || !fraudStatus)));
+  return statusCode === "200" && (fraudStatus == null || fraudStatus === "accept") &&
+    (transactionStatus === "settlement" || transactionStatus === "capture");
 }

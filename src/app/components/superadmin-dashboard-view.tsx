@@ -144,6 +144,8 @@ export function SuperadminDashboardView() {
   const [paymentSettingsLoaded, setPaymentSettingsLoaded] = useState(false);
   const [paymentSettingsError, setPaymentSettingsError] = useState<string | null>(null);
   const [midtransReady, setMidtransReady] = useState(false);
+  const [midtransCheckoutEnabled, setMidtransCheckoutEnabled] = useState(false);
+  const [midtransCheckoutPhase, setMidtransCheckoutPhase] = useState<"closed" | "sandbox" | "test" | "public">("closed");
   const [midtransEnvironment, setMidtransEnvironment] = useState<"sandbox" | "production">("sandbox");
 
   const [rejectModalOpen, setRejectModalOpen] = useState(false);
@@ -281,6 +283,8 @@ export function SuperadminDashboardView() {
         const d = res.data;
         setPaymentMode(d.payment_mode === "midtrans" ? "midtrans" : "manual");
         setMidtransReady(Boolean(d.midtrans_ready));
+        setMidtransCheckoutEnabled(Boolean(d.midtrans_checkout_enabled));
+        setMidtransCheckoutPhase(d.midtrans_checkout_phase || "closed");
         setMidtransEnvironment(d.midtrans_environment === "production" ? "production" : "sandbox");
         setPaymentSettingsLoaded(true);
         setPaymentSettingsError(null);
@@ -772,7 +776,7 @@ export function SuperadminDashboardView() {
             </label>
             <label className={`flex gap-3 rounded-lg border p-4 ${midtransReady ? "cursor-pointer" : "opacity-60"}`}>
               <input type="radio" name="payment-mode" checked={paymentMode === "midtrans"} onChange={() => setPaymentMode("midtrans")} disabled={!midtransReady} />
-              <span><strong className="block">Midtrans</strong><span className="text-sm text-slate-600">Pembayaran otomatis melalui Midtrans ({midtransEnvironment}). {midtransReady ? "" : "Server Key, Signature Secret Key, dan URL webhook harus dikonfigurasi di server."}</span></span>
+              <span><strong className="block">Midtrans</strong><span className="text-sm text-slate-600">Pembayaran otomatis melalui Midtrans ({midtransEnvironment}). {midtransReady ? (midtransCheckoutPhase === "test" ? "Checkout hanya untuk akun penguji yang diizinkan." : midtransCheckoutEnabled ? "Checkout terbuka." : "Checkout ditutup sementara oleh pengaturan server.") : "Server Key, Signature Secret Key, URL webhook, dan URL kembali harus dikonfigurasi di server."}</span></span>
             </label>
           </fieldset>
           {paymentSettingsError && <div role="alert" className="text-sm text-red-700">{paymentSettingsError} <Button type="button" variant="link" onClick={() => void loadSuperadminSettings()}>Coba Lagi</Button></div>}
