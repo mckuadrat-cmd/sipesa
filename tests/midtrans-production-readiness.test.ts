@@ -2,15 +2,15 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { paymentCountdown } from "../src/app/lib/midtrans-time.ts";
 import { buildBillingHistory, effectiveMidtransStatus, matchingMidtransCredit } from "../supabase/functions/_shared/midtrans-history.ts";
-import { applyMidtransStatus, buildSnapPayload, canCancelMidtransStatus, cancelMidtransTransaction, canCreateCheckout, checkoutEnabled, checkoutPhase, fetchMidtransStatus, legacyRedirectResumeUnavailable, makeMidtransOrderId, midtransPaymentOutcome, orderEnvironment, parseMidtransExpiry, snapSessionCannotPayAfter404, unsentSnapTokenTimedOut, validReturnUrl } from "../supabase/functions/_shared/midtrans-payment.ts";
+import { applyMidtransStatus, buildSnapPayload, canCancelMidtransStatus, cancelMidtransTransaction, cancelSnapSession, canCreateCheckout, checkoutEnabled, checkoutPhase, confirmedSnapSessionCancellation, fetchMidtransStatus, legacyRedirectResumeUnavailable, makeMidtransOrderId, midtransCancellationPath, midtransPaymentOutcome, orderEnvironment, parseMidtransExpiry, snapSessionCannotPayAfter404, unsentSnapTokenTimedOut, validReturnUrl } from "../supabase/functions/_shared/midtrans-payment.ts";
 
 const id = makeMidtransOrderId("production", "12345678-1234-4234-8234-123456789abc");
 const tx = { id, org_id: "org-1", user_id: "user-1", amount_tokens: 100, amount_idr: 110000, status: "pending", environment: "production" as const };
 const paid = { order_id: id, status_code: "200", gross_amount: "110000.00", transaction_status: "settlement", fraud_status: "accept" };
 
-function fakeStore() {
+function fakeStore(initial: any = tx) {
   let credits = 0;
-  let stored: any = { ...tx };
+  let stored: any = { ...initial };
   const supa = {
     rpc: async (_name: string, args: any) => {
       assert.equal(args.p_provider, "midtrans");
@@ -116,6 +116,7 @@ test("an uncredited session can be released only after a verified 404 and eight 
   assert.equal(snapSessionCannotPayAfter404(oldOrder, Date.parse(created) + 8 * 86400_000), true);
   assert.equal(snapSessionCannotPayAfter404({ ...oldOrder, status: "success" }, Date.parse(created) + 8 * 86400_000), false);
   assert.equal(snapSessionCannotPayAfter404({ ...oldOrder, payment_type: "gopay" }, Date.parse(created) + 8 * 86400_000), false);
+  assert.equal(snapSessionCannotPayAfter404({ ...oldOrder, snap_token_created_at: "2026-12-07T00:00:00Z" }, Date.parse(created) + 8 * 86400_000), false);
 });
 
 test("verified GoPay ledger remains a single +5 success even when stored order is pending", () => {
@@ -198,6 +199,7 @@ test("failed Snap attempts remain reconcilable; terminal cancellation and expiry
     const result = await applyMidtransStatus(store.supa, tx, { ...paid, status_code: "202", transaction_status: status }, "production");
     assert.equal(result.kind, "failed");
     assert.equal(store.stored.status, status === "expire" ? "expired" : "cancelled");
+    assert.ok(Date.parse(store.stored.post_close_recheck_at) > Date.now());
     assert.equal(store.rpcCalls, 0);
   }
   const store = fakeStore();
@@ -208,6 +210,12 @@ test("failed Snap attempts remain reconcilable; terminal cancellation and expiry
 
 test("cancellation requires a verified pending order and calls the correct Midtrans API", async () => {
   const pending = { ...paid, status_code: "201", transaction_status: "pending" };
+  assert.equal(midtransCancellationPath(null, { ...tx, snap_token: "snap-token" }, "production"), "snap_session");
+  assert.equal(midtransCancellationPath(null, tx, "production"), "legacy");
+  assert.equal(midtransCancellationPath(pending, tx, "production"), "transaction");
+  assert.equal(midtransCancellationPath({ ...pending, status_code: "200" }, tx, "production"), "transaction");
+  assert.equal(midtransCancellationPath(paid, tx, "production"), "synchronize");
+  assert.equal(midtransCancellationPath({ ...pending, gross_amount: "1.00" }, tx, "production"), "invalid");
   assert.equal(canCancelMidtransStatus(pending, tx, "production"), true);
   assert.equal(canCancelMidtransStatus({ ...pending, gross_amount: "1.00" }, tx, "production"), false);
   assert.equal(canCancelMidtransStatus({ ...pending, order_id: "other" }, tx, "production"), false);
@@ -219,10 +227,50 @@ test("cancellation requires a verified pending order and calls the correct Midtr
     assert.equal(url, `https://api.midtrans.com/v2/${id}/cancel`);
     assert.equal(init.method, "POST");
     assert.match(String((init.headers as Record<string, string>).Authorization), /^Basic /);
-    return new Response(null, { status: 200 });
+    return Response.json({ status_code: "200", transaction_status: "cancel" });
   };
-  assert.equal(await cancelMidtransTransaction(id, "production", "test-key", fetcher as typeof fetch), true);
+  assert.deepEqual(await cancelMidtransTransaction(id, "production", "test-key", fetcher as typeof fetch),
+    { accepted: true, httpStatus: 200, statusCode: "200" });
   assert.equal(called, 1);
+  const rejected = async () => Response.json({ status_code: "412", status_message: "Cannot modify" }, { status: 412 });
+  assert.deepEqual(await cancelMidtransTransaction(id, "production", "test-key", rejected as typeof fetch),
+    { accepted: false, httpStatus: 412, statusCode: "412" });
+});
+
+test("Snap Session Cancel handles success and in-progress without guessing order status", async () => {
+  const base = (body: unknown, status = 200) => async (url: string, init: RequestInit) => {
+    assert.equal(url, "https://app.midtrans.com/snap/v1/transactions/snap-token/cancel");
+    assert.equal(init.method, "POST");
+    assert.equal((init.headers as Record<string, string>).Authorization, "test-key");
+    return Response.json(body, { status });
+  };
+  assert.deepEqual(await cancelSnapSession("snap-token", "production", "test-key", base({ canceled_at: "2026-12-17T01:00:00Z" }) as typeof fetch), { kind: "cancelled", httpStatus: 200 });
+  assert.deepEqual(await cancelSnapSession("snap-token", "production", "test-key", base({ error_messages: ["Transaction is on progress"] }, 400) as typeof fetch), { kind: "in_progress", httpStatus: 400 });
+  assert.deepEqual(await cancelSnapSession("snap-token", "production", "test-key", base({ error_messages: ["token already canceled"] }, 400) as typeof fetch), { kind: "already_cancelled", httpStatus: 400 });
+  assert.deepEqual(await cancelSnapSession("snap-token", "production", "test-key", base({ error_messages: ["token not found"] }, 404) as typeof fetch), { kind: "not_found", httpStatus: 404 });
+  const unstarted = { ...tx, snap_token: "snap-token" };
+  assert.equal(confirmedSnapSessionCancellation("cancelled", null, unstarted), true);
+  assert.equal(confirmedSnapSessionCancellation("already_cancelled", null, unstarted), true);
+  assert.equal(confirmedSnapSessionCancellation("in_progress", null, unstarted), false);
+  assert.equal(confirmedSnapSessionCancellation("not_found", null, unstarted), false);
+  assert.equal(confirmedSnapSessionCancellation("cancelled", { ...paid, status_code: "201", transaction_status: "pending" }, unstarted), false);
+});
+
+test("late paid status after local cancellation still credits once", async () => {
+  const store = fakeStore();
+  const cancelled = { ...tx, status: "cancelled" };
+  assert.equal((await applyMidtransStatus(store.supa, cancelled, paid, "production")).kind, "credited");
+  assert.equal((await applyMidtransStatus(store.supa, store.stored, paid, "production")).kind, "duplicate");
+  assert.equal(store.stored.status, "success");
+  assert.equal(store.rpcCalls, 2);
+});
+
+test("late pending webhook cannot reopen a confirmed cancellation", async () => {
+  const cancelled = { ...tx, status: "cancelled" };
+  const store = fakeStore(cancelled);
+  await applyMidtransStatus(store.supa, cancelled, { ...paid, status_code: "201", transaction_status: "pending" }, "production");
+  assert.equal(store.rpcCalls, 0);
+  assert.equal(store.stored.status, "cancelled");
 });
 
 test("pending status records actual channel and Midtrans expiry without credit", async () => {
@@ -251,6 +299,10 @@ test("reconciliation calls the matching Midtrans environment and treats pre-paym
   assert.match(requested, /^https:\/\/api\.midtrans\.com\/v2\//);
   assert.equal(await fetchMidtransStatus(id, "sandbox", "test-key", mockFetch as typeof fetch), null);
   assert.match(requested, /^https:\/\/api\.sandbox\.midtrans\.com\/v2\//);
+  const json404 = async () => Response.json({ status_code: "404", status_message: "The requested resource is not found" });
+  assert.equal(await fetchMidtransStatus(id, "production", "test-key", json404 as typeof fetch), null);
+  const json401 = async () => Response.json({ status_code: "401", status_message: "Unauthorized" });
+  await assert.rejects(() => fetchMidtransStatus(id, "production", "test-key", json401 as typeof fetch), /code 401/);
 });
 
 test("reconciliation validates a paid Get Status response before crediting", async () => {

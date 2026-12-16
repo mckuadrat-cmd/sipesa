@@ -88,7 +88,7 @@ export function legacyRedirectResumeUnavailable(tx: StoredMidtransPayment): bool
 }
 
 export function snapSessionCannotPayAfter404(tx: StoredMidtransPayment, now: number): boolean {
-  const created = Date.parse(String(tx.created_at || ""));
+  const created = Date.parse(String(tx.snap_token_created_at || tx.created_at || ""));
   // Snap tokens have a maximum seven-day lifetime. Use an extra day for
   // clock drift. Call this only after Get Status 404 and no credit ledger.
   return tx.status === "pending" && !tx.payment_type && !tx.payment_expires_at &&
@@ -99,6 +99,7 @@ export type StoredMidtransPayment = {
   id: string; org_id: string; user_id?: string | null; amount_tokens: number;
   amount_idr: number; status: string; environment?: MidtransEnvironment;
   billing_ledger_id?: string | null; created_at?: string; snap_token?: string | null;
+  snap_token_created_at?: string | null;
   checkout_flow?: string; payment_type?: string | null; va_bank?: string | null;
   payment_expires_at?: string | null; last_attempt_status?: string | null;
   midtrans_status?: string | null;
@@ -123,17 +124,54 @@ export async function fetchMidtransStatus(
   // Snap may return 404 before the customer selects a payment method.
   if (response.status === 404) return null;
   if (!response.ok) throw new Error(`Midtrans Get Status HTTP ${response.status}`);
-  return await response.json();
+  const body = await response.json();
+  // Some Midtrans gateways carry the API status in JSON even with HTTP 200.
+  // This response has no order/amount fields and must not enter validation.
+  if (body?.status_code === "404") return null;
+  if (body?.status_code === "401" || body?.status_code === "400") throw new Error(`Midtrans Get Status code ${body.status_code}`);
+  return body;
 }
 
 export function canCancelMidtransStatus(status: MidtransStatus, tx: StoredMidtransPayment, environment: MidtransEnvironment): boolean {
-  return !validateMidtransStatus(status, tx, environment) && status.transaction_status === "pending" && status.status_code === "201";
+  return !validateMidtransStatus(status, tx, environment) && status.transaction_status === "pending" &&
+    (status.status_code === "201" || status.status_code === "200");
+}
+
+export function midtransCancellationPath(status: MidtransStatus | null, tx: StoredMidtransPayment, environment: MidtransEnvironment) {
+  if (!status) return tx.snap_token ? "snap_session" as const : "legacy" as const;
+  if (validateMidtransStatus(status, tx, environment)) return "invalid" as const;
+  return canCancelMidtransStatus(status, tx, environment) ? "transaction" as const : "synchronize" as const;
+}
+
+export type SnapCancellation = "cancelled" | "already_cancelled" | "in_progress" | "not_found" | "rejected";
+
+export function confirmedSnapSessionCancellation(result: SnapCancellation, status: MidtransStatus | null, tx: StoredMidtransPayment): boolean {
+  return Boolean(tx.snap_token && tx.status === "pending" && status === null &&
+    (result === "cancelled" || result === "already_cancelled"));
+}
+
+export async function cancelSnapSession(
+  token: string, environment: MidtransEnvironment, serverKey: string,
+  fetcher: typeof fetch = fetch,
+): Promise<{ kind: SnapCancellation; httpStatus: number }> {
+  const host = environment === "production" ? "https://app.midtrans.com" : "https://app.sandbox.midtrans.com";
+  const response = await fetcher(`${host}/snap/v1/transactions/${encodeURIComponent(token)}/cancel`, {
+    method: "POST", headers: { Authorization: serverKey, "Content-Type": "application/json", Accept: "application/json" },
+    signal: AbortSignal.timeout(8_000),
+  });
+  const body = await response.json().catch(() => null);
+  if (response.ok && typeof body?.canceled_at === "string" && !Number.isNaN(Date.parse(body.canceled_at))) return { kind: "cancelled", httpStatus: response.status };
+  const messages = Array.isArray(body?.error_messages) ? body.error_messages.filter((x: unknown) => typeof x === "string").join(" ").toLowerCase() : "";
+  if (messages.includes("already canceled")) return { kind: "already_cancelled", httpStatus: response.status };
+  if (messages.includes("on progress")) return { kind: "in_progress", httpStatus: response.status };
+  if (messages.includes("token not found")) return { kind: "not_found", httpStatus: response.status };
+  return { kind: "rejected", httpStatus: response.status };
 }
 
 export async function cancelMidtransTransaction(
   orderId: string, environment: MidtransEnvironment, serverKey: string,
   fetcher: typeof fetch = fetch,
-): Promise<boolean> {
+): Promise<{ accepted: boolean; httpStatus: number; statusCode: string | null }> {
   const host = environment === "production" ? "https://api.midtrans.com" : "https://api.sandbox.midtrans.com";
   const response = await fetcher(`${host}/v2/${encodeURIComponent(orderId)}/cancel`, {
     method: "POST", headers: { Authorization: `Basic ${btoa(serverKey + ":")}`, Accept: "application/json" },
@@ -141,7 +179,9 @@ export async function cancelMidtransTransaction(
   });
   // A refusal can mean that a payment completed concurrently. The caller
   // must query Get Status again; neither response changes a local order.
-  return response.ok;
+  const body = await response.json().catch(() => null);
+  return { accepted: response.ok && body?.transaction_status === "cancel" && body?.status_code === "200",
+    httpStatus: response.status, statusCode: typeof body?.status_code === "string" ? body.status_code : null };
 }
 
 export function validateMidtransStatus(status: MidtransStatus, tx: StoredMidtransPayment, activeEnvironment: MidtransEnvironment): string | null {
@@ -202,7 +242,9 @@ export async function applyMidtransStatus(supa: any, tx: StoredMidtransPayment, 
     return { kind: "attempt_failed" as const };
   }
   if (outcome === "failed" && tx.status === "pending") {
-    const next = { ...tx, ...details, status: status.transaction_status === "expire" ? "expired" : status.transaction_status === "cancel" ? "cancelled" : "failed", failed_at: new Date().toISOString() };
+    const next = { ...tx, ...details, status: status.transaction_status === "expire" ? "expired" : status.transaction_status === "cancel" ? "cancelled" : "failed",
+      failed_at: new Date().toISOString(),
+      post_close_recheck_at: ["cancel", "expire"].includes(String(status.transaction_status)) ? new Date(Date.now() + 120_000).toISOString() : null };
     const { error } = await supa.from("key_info").update({ value: next }).eq("key", txKey).filter("value->>status", "eq", "pending");
     if (error) throw error;
   }

@@ -25,6 +25,10 @@ Untuk perbaikan regresi riwayat Billing, deploy `server` **sebelum** frontend. W
 
 Penyempurnaan pembayaran tertunda juga menambahkan `/billing/midtrans/:orderId/cancel` pada fungsi `server`. Rute ini memeriksa Get Status sebelum memanggil Cancel API Midtrans dan memeriksa ulang hasilnya. Deploy fungsi `server` baru sebelum frontend yang menampilkan tombol **Batalkan**. Tidak ada secret atau migrasi baru; jangan mengubah konfigurasi Production yang sudah berjalan.
 
+Pembatalan kini memakai Snap Session Cancel untuk sesi yang belum memilih metode dan masih memiliki token, serta Transaction Cancel untuk transaksi Midtrans yang sudah `pending` (termasuk Virtual Account). Jika pembatalan transaksi ditolak, periksa kode HTTP/status di log fungsi `server` dan pastikan Server Key yang sedang dipakai memiliki izin **Cancel transaction** di Midtrans Access Keys. Jangan menampilkan Server Key atau isi respons mentah kepada pengguna. Status 404 dari Get Status sebelum pemilihan metode bukan bukti kegagalan; order lama tanpa token baru ditutup setelah batas maksimum sesi Snap terlampaui dan status Midtrans tetap 404.
+
+Scheduler yang sudah ada tetap memproses order `pending` dan kini memeriksa ulang sekali order yang baru dibatalkan atau kedaluwarsa, dua menit setelah penutupan. Pemeriksaan ini menangkap pembayaran yang datang bersamaan atau webhook yang terlambat tanpa mengulang pemindaian order lama. Kreditan tetap melalui RPC idempoten. Tidak ada perubahan SQL untuk mekanisme ini.
+
 ## 4. Build dan deploy frontend
 
 Frontend adalah React/Vite. Platform hosting production tidak dinyatakan pada konfigurasi repository, jadi gunakan mekanisme rilis hosting SIPESA yang sudah dipakai Owner. Set variabel build pada hosting:

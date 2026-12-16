@@ -293,9 +293,11 @@ export function BillingView({ billingData, transactions, onUpdate }: BillingView
     setCancelling(false);
     setCancelOrder(null);
     onUpdate?.();
-    setNotice(result.success
-      ? { title: "Pembayaran Dibatalkan", message: "Pembayaran telah dibatalkan di Midtrans. Anda dapat membuat pembayaran baru." }
-      : { title: "Pembatalan Belum Berhasil", message: result.error });
+    if (!result.success) setNotice({ title: "Pembatalan Belum Berhasil", message: result.error });
+    else if (result.data.status === "cancelled" || result.data.status === "expired")
+      setNotice({ title: result.data.status === "cancelled" ? "Pembayaran Dibatalkan" : "Pembayaran Kedaluwarsa", message: "Anda dapat membuat pembayaran baru." });
+    else if (result.data.status === "success") setNotice({ title: "Pembayaran Berhasil", message: "Pembayaran telah diterima. Saldo dan riwayat sudah diperbarui." });
+    else setNotice({ title: "Pembayaran Masih Aktif", message: "Cek status lagi sebelum membuat pembayaran baru." });
   };
 
   const beginPayment = async () => {
