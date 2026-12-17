@@ -1153,13 +1153,13 @@ export function SuperadminDashboardView() {
                     <td className="px-5 py-4">
                       <Badge
                         className={
-                          req.status === "approved" || req.status === "success"
+                          ["approved", "success", "settlement", "capture"].includes(String(req.status).toLowerCase()) || req.status_label === "Berhasil" || req.status_label === "Disetujui"
                             ? "bg-emerald-500 text-white"
-                            : req.status === "rejected" || req.status === "failed"
+                            : ["rejected", "failed", "failure", "deny"].includes(String(req.status).toLowerCase()) || req.status_label === "Gagal" || req.status_label === "Ditolak"
                               ? "bg-rose-500 text-white"
-                              : req.status === "cancelled" || req.status === "expired"
+                              : ["cancelled", "cancel", "expired", "expire"].includes(String(req.status).toLowerCase())
                                 ? "bg-slate-500 text-white"
-                              : "bg-amber-500 text-black"
+                                : "bg-amber-500 text-black"
                         }
                       >
                         {req.status_label || (req.status === "approved" ? "Disetujui" : "Menunggu Pembayaran")}
