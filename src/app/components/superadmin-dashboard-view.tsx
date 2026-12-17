@@ -137,10 +137,11 @@ export function SuperadminDashboardView() {
   // Manual payment state variables
   const [paymentRequests, setPaymentRequests] = useState<any[]>([]);
   const [loadingRequests, setLoadingRequests] = useState(false);
-  const [paymentStatusFilter, setPaymentStatusFilter] = useState("submitted");
+  const [paymentStatusFilter, setPaymentStatusFilter] = useState("all");
   const [paymentDetail, setPaymentDetail] = useState<any | null>(null);
   const [submittingSettings, setSubmittingSettings] = useState(false);
   const [paymentMode, setPaymentMode] = useState<PaymentMode>("manual");
+  const [minimumTopupInput, setMinimumTopupInput] = useState("1");
   const [paymentSettingsLoaded, setPaymentSettingsLoaded] = useState(false);
   const [paymentSettingsError, setPaymentSettingsError] = useState<string | null>(null);
   const [midtransReady, setMidtransReady] = useState(false);
@@ -255,10 +256,10 @@ export function SuperadminDashboardView() {
     { intervalMs: 30_000 },
   );
 
-  const loadSuperadminRequests = async (showLoading = true) => {
+  const loadSuperadminRequests = async (showLoading = true, refresh = false) => {
     if (showLoading) setLoadingRequests(true);
     try {
-      const res = await api.getSuperadminManualRequests(paymentStatusFilter);
+      const res = await api.getSuperadminManualRequests(paymentStatusFilter, refresh);
       if (res.success) {
         setPaymentRequests(res.data);
       } else {
@@ -282,6 +283,7 @@ export function SuperadminDashboardView() {
       if (res.success && res.data) {
         const d = res.data;
         setPaymentMode(d.payment_mode === "midtrans" ? "midtrans" : "manual");
+        setMinimumTopupInput(String(d.minimum_topup_tokens ?? 1));
         setMidtransReady(Boolean(d.midtrans_ready));
         setMidtransCheckoutEnabled(Boolean(d.midtrans_checkout_enabled));
         setMidtransCheckoutPhase(d.midtrans_checkout_phase || "closed");
@@ -298,13 +300,18 @@ export function SuperadminDashboardView() {
   };
 
   const handleSavePaymentMode = async () => {
+    const minimum = Number(minimumTopupInput);
+    if (!Number.isSafeInteger(minimum) || minimum < 1 || minimum > 1_000_000) {
+      toast.error("Minimal top-up harus antara 1 dan 1.000.000 token.");
+      return;
+    }
     setSubmittingSettings(true);
     try {
-      const result = await api.updateSuperadminPaymentSettings({ payment_mode: paymentMode });
-      if (result.success) toast.success("Metode pembayaran berhasil disimpan.");
+      const result = await api.updateSuperadminPaymentSettings({ payment_mode: paymentMode, minimum_topup_tokens: minimum });
+      if (result.success) toast.success("Pengaturan pembayaran berhasil disimpan.");
       else toast.error(result.error);
     } catch {
-      toast.error("Gagal menyimpan metode pembayaran.");
+      toast.error("Gagal menyimpan pengaturan pembayaran.");
     } finally {
       setSubmittingSettings(false);
     }
@@ -779,8 +786,13 @@ export function SuperadminDashboardView() {
               <span><strong className="block">Midtrans</strong><span className="text-sm text-slate-600">Pembayaran otomatis melalui Midtrans ({midtransEnvironment}). {midtransReady ? (midtransCheckoutPhase === "test" ? "Checkout hanya untuk akun penguji yang diizinkan." : midtransCheckoutEnabled ? "Checkout terbuka." : "Checkout ditutup sementara oleh pengaturan server.") : "Server Key, Signature Secret Key, URL webhook, dan URL kembali harus dikonfigurasi di server."}</span></span>
             </label>
           </fieldset>
+          <div className="space-y-2">
+            <Label htmlFor="minimum-topup-tokens" className="text-sm font-semibold text-slate-700">Minimal Top-up Token</Label>
+            <Input id="minimum-topup-tokens" type="number" min="1" max="1000000" step="1" value={minimumTopupInput} onChange={(event) => setMinimumTopupInput(event.target.value)} disabled={submittingSettings} className="max-w-xs" />
+            <p className="text-xs text-slate-500">Berlaku untuk pembayaran baru. Pembayaran yang sudah dibuat tidak berubah.</p>
+          </div>
           {paymentSettingsError && <div role="alert" className="text-sm text-red-700">{paymentSettingsError} <Button type="button" variant="link" onClick={() => void loadSuperadminSettings()}>Coba Lagi</Button></div>}
-          <Button type="button" onClick={() => void handleSavePaymentMode()} disabled={!paymentSettingsLoaded || Boolean(paymentSettingsError) || submittingSettings || (paymentMode === "midtrans" && !midtransReady)}>{submittingSettings ? "Menyimpan…" : "Simpan Metode Pembayaran"}</Button>
+          <Button type="button" onClick={() => void handleSavePaymentMode()} disabled={!paymentSettingsLoaded || Boolean(paymentSettingsError) || submittingSettings || (paymentMode === "midtrans" && !midtransReady)}>{submittingSettings ? "Menyimpan…" : "Simpan Pengaturan"}</Button>
           <p className="text-xs text-slate-500">Gateway lain dapat ditambahkan setelah integrasinya tersedia.</p>
         </Card>
       )}
@@ -1083,13 +1095,18 @@ export function SuperadminDashboardView() {
             <div className="flex flex-wrap items-center gap-2">
               <label htmlFor="payment-status-filter" className="text-xs font-semibold text-slate-600">Status</label>
               <select id="payment-status-filter" value={paymentStatusFilter} onChange={(event) => setPaymentStatusFilter(event.target.value)} className="h-9 rounded-lg border border-slate-200 bg-white px-3 text-xs">
-                <option value="submitted">Menunggu</option>
-                <option value="approved">Disetujui</option>
-                <option value="rejected">Ditolak</option>
-                <option value="draft">Menunggu Bukti</option>
                 <option value="all">Semua Status</option>
+                <option value="success">Berhasil</option>
+                <option value="pending">Menunggu Pembayaran</option>
+                <option value="cancelled">Dibatalkan</option>
+                <option value="expired">Kedaluwarsa</option>
+                <option value="failed">Gagal</option>
+                <option value="approved">Disetujui (Manual)</option>
+                <option value="submitted">Menunggu Verifikasi</option>
+                <option value="rejected">Ditolak (Manual)</option>
+                <option value="draft">Menunggu Bukti</option>
               </select>
-              <Button onClick={() => loadSuperadminRequests(true)} variant="outline" className="h-9 text-xs">Perbarui</Button>
+              <Button onClick={() => loadSuperadminRequests(true, true)} variant="outline" className="h-9 text-xs" disabled={loadingRequests}>{loadingRequests ? "Memperbarui…" : "Perbarui"}</Button>
             </div>
           </div>
 
@@ -1136,14 +1153,16 @@ export function SuperadminDashboardView() {
                     <td className="px-5 py-4">
                       <Badge
                         className={
-                          req.status === "approved"
+                          req.status === "approved" || req.status === "success"
                             ? "bg-emerald-500 text-white"
-                            : req.status === "rejected"
+                            : req.status === "rejected" || req.status === "failed"
                               ? "bg-rose-500 text-white"
+                              : req.status === "cancelled" || req.status === "expired"
+                                ? "bg-slate-500 text-white"
                               : "bg-amber-500 text-black"
                         }
                       >
-                        {req.status_label || (req.status === "approved" ? "Disetujui" : req.status === "rejected" ? "Ditolak" : "Menunggu Verifikasi")}
+                        {req.status_label || (req.status === "approved" ? "Disetujui" : "Menunggu Pembayaran")}
                       </Badge>
                     </td>
                     <td className="px-5 py-4 text-right">

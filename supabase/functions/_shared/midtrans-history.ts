@@ -26,8 +26,16 @@ export function effectiveMidtransStatus(tx: StoredMidtransPayment, ledger: Billi
   if (matchingMidtransCredit(tx, ledger)) return "success";
   if (ledger?.provider === "midtrans" && ledger.external_reference === tx.id) return "review";
   if (["success", "settlement", "capture"].includes(tx.status)) return "review";
-  if (tx.status === "failed" && tx.midtrans_status === "cancel") return "cancelled";
-  return tx.status;
+  if (["cancelled", "cancel"].includes(tx.status) || tx.midtrans_status === "cancel" || tx.midtrans_status === "snap_session_cancel") return "cancelled";
+  if (["expired", "expire"].includes(tx.status) || tx.midtrans_status === "expire" || tx.midtrans_status === "snap_session_expire") return "expired";
+  if (["failed", "failure", "deny"].includes(tx.status)) return "failed";
+  return tx.status === "pending" ? "pending" : "review";
+}
+
+export function midtransStatusLabel(status: string): string {
+  return status === "success" ? "Berhasil" : status === "pending" ? "Menunggu Pembayaran" :
+    status === "cancelled" ? "Dibatalkan" : status === "expired" ? "Kedaluwarsa" :
+    status === "failed" ? "Gagal" : "Perlu Pemeriksaan";
 }
 
 export function buildBillingHistory(

@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { paymentCountdown } from "../src/app/lib/midtrans-time.ts";
-import { buildBillingHistory, effectiveMidtransStatus, matchingMidtransCredit } from "../supabase/functions/_shared/midtrans-history.ts";
+import { buildBillingHistory, effectiveMidtransStatus, matchingMidtransCredit, midtransStatusLabel } from "../supabase/functions/_shared/midtrans-history.ts";
+import { minimumTopupTokens, quickTopupAmounts, validMinimumTopupTokens } from "../supabase/functions/_shared/billing-policy.ts";
 import { applyMidtransStatus, buildSnapPayload, canCancelMidtransStatus, cancelMidtransTransaction, cancelSnapSession, canCreateCheckout, checkoutEnabled, checkoutPhase, confirmedSnapSessionCancellation, fetchMidtransStatus, legacyRedirectResumeUnavailable, makeMidtransOrderId, midtransCancellationPath, midtransPaymentOutcome, orderEnvironment, parseMidtransExpiry, snapSessionCannotPayAfter404, unsentSnapTokenTimedOut, validReturnUrl } from "../supabase/functions/_shared/midtrans-payment.ts";
 
 const id = makeMidtransOrderId("production", "12345678-1234-4234-8234-123456789abc");
@@ -148,6 +149,36 @@ test("historical Midtrans cancel is shown as cancelled without credit", () => {
   const cancelled = { ...tx, status: "failed", midtrans_status: "cancel" };
   assert.equal(effectiveMidtransStatus(cancelled, null), "cancelled");
   assert.equal(buildBillingHistory([], [cancelled], () => false)[0].status, "cancelled");
+});
+
+test("user and admin payment status use the same verified order and ledger evidence", () => {
+  const cases = [
+    { order: { ...tx, status: "cancelled" }, expected: "cancelled", label: "Dibatalkan" },
+    { order: { ...tx, status: "failed", midtrans_status: "cancel" }, expected: "cancelled", label: "Dibatalkan" },
+    { order: { ...tx, status: "expired" }, expected: "expired", label: "Kedaluwarsa" },
+    { order: { ...tx, status: "failed" }, expected: "failed", label: "Gagal" },
+    { order: { ...tx, status: "pending" }, expected: "pending", label: "Menunggu Pembayaran" },
+  ];
+  for (const { order, expected, label } of cases) {
+    assert.equal(effectiveMidtransStatus(order, null), expected);
+    assert.equal(buildBillingHistory([], [order], () => false)[0].status, expected);
+    assert.equal(midtransStatusLabel(expected), label);
+  }
+  const ledger = { id: "ledger-1", org_id: tx.org_id, type: "topup", tokens_delta: tx.amount_tokens,
+    amount_idr: tx.amount_idr, provider: "midtrans", external_reference: tx.id, created_at: "2026-12-17T00:00:00Z" };
+  assert.equal(effectiveMidtransStatus({ ...tx, status: "cancelled" }, ledger), "success");
+  assert.equal(buildBillingHistory([ledger], [{ ...tx, status: "cancelled" }], () => false)[0].status, "success");
+});
+
+test("minimum top-up policy rejects invalid API values and adjusts quick amounts", () => {
+  assert.equal(minimumTopupTokens(undefined), 1);
+  for (const invalid of [0, -1, 1.5, "100", Number.MAX_SAFE_INTEGER, Infinity]) {
+    assert.equal(validMinimumTopupTokens(invalid), false);
+  }
+  assert.equal(validMinimumTopupTokens(250), true);
+  assert.deepEqual(quickTopupAmounts(1), [100, 250, 500, 1000]);
+  assert.deepEqual(quickTopupAmounts(300), [300, 500, 1000]);
+  assert.deepEqual(quickTopupAmounts(1500), [1500]);
 });
 
 test("mismatched ledger stays visible without falsely confirming its order", () => {

@@ -18,7 +18,8 @@ import {
   resolveIdempotencyReplay,
 } from "./broadcast-create-guards.ts";
 import { applyMidtransStatus, buildSnapPayload, cancelMidtransTransaction, cancelSnapSession, canCreateCheckout, checkoutPhase, confirmedSnapSessionCancellation, fetchMidtransStatus, legacyRedirectResumeUnavailable, midtransCancellationPath, makeMidtransOrderId, midtransEnvironment, midtransPaymentOutcome, orderEnvironment, snapSessionCannotPayAfter404, validReturnUrl, validateMidtransStatus } from "../_shared/midtrans-payment.ts";
-import { buildBillingHistory, effectiveMidtransStatus, matchingMidtransCredit } from "../_shared/midtrans-history.ts";
+import { buildBillingHistory, effectiveMidtransStatus, matchingMidtransCredit, midtransStatusLabel } from "../_shared/midtrans-history.ts";
+import { minimumTopupTokens, validMinimumTopupTokens } from "../_shared/billing-policy.ts";
 
 // ===== Helpers =====
 function waStatusRank(status?: string | null): number {
@@ -1825,6 +1826,12 @@ async function getPaymentMode(supa: any): Promise<"manual" | "midtrans"> {
   const { data, error } = await supa.from("key_info").select("value").eq("key", "payment_settings").maybeSingle();
   if (error) throw error;
   return data?.value?.payment_mode === "midtrans" ? "midtrans" : "manual";
+}
+
+async function getMinimumTopupTokens(supa: any): Promise<number> {
+  const { data, error } = await supa.from("key_info").select("value").eq("key", "payment_settings").maybeSingle();
+  if (error) throw error;
+  return minimumTopupTokens(data?.value?.minimum_topup_tokens);
 }
 
 function midtransConfigReady(): boolean {
@@ -5144,31 +5151,32 @@ app.get(`${API_PREFIX}/billing/transactions`, requireAuth, async (c) => {
     const user = c.get("authUser");
     const supa = sb();
 
-    const { data, error } = await supa
-      .from("billing_transactions")
-      .select("*")
-      .eq("org_id", user.org_id)
-      .order("created_at", { ascending: false })
-      .limit(50);
-
-    if (error) return c.json(jsonFail(error.message), 500);
-
-    const { data: midtransTxRows, error: midtransError } = await supa
-      .from("key_info")
-      .select("key, value")
-      .like("key", "midtrans_tx:SIPESA-%")
-      .contains("value", { org_id: user.org_id });
-    if (midtransError) throw midtransError;
-
-    const midtransTxs = (midtransTxRows ?? [])
+    const ledgers: any[] = [];
+    for (let offset = 0; ; offset += 500) {
+      const { data: page, error } = await supa.from("billing_transactions").select("*")
+        .eq("org_id", user.org_id).order("created_at", { ascending: false }).order("id", { ascending: false })
+        .range(offset, offset + 499);
+      if (error) throw error;
+      ledgers.push(...(page ?? []));
+      if ((page ?? []).length < 500) break;
+    }
+    const midtransTxRows: any[] = [];
+    for (let offset = 0; ; offset += 500) {
+      const { data: page, error } = await supa.from("key_info").select("key, value")
+        .like("key", "midtrans_tx:SIPESA-%")
+        .filter("value->>org_id", "eq", user.org_id)
+        .order("key", { ascending: true }).range(offset, offset + 499);
+      if (error) throw error;
+      midtransTxRows.push(...(page ?? []));
+      if ((page ?? []).length < 500) break;
+    }
+    const midtransTxs = midtransTxRows
       .map((r: any) => r.value)
       .filter((v: any) => v && v.org_id === user.org_id && typeof v.id === "string");
     const paymentMode = await getPaymentMode(supa);
-    const ledgers = [...(data ?? [])];
     const seenLedgerIds = new Set(ledgers.map((row: any) => row.id));
-    // The ordinary ledger page is limited to 50 entries. Resolve every
-    // Midtrans order by its unique provider reference so an older credit is
-    // not mistaken for a pending payment when it falls outside that page.
+    // Resolve every gateway order by its provider reference. The historical
+    // order and ledger reads are paged, so older manual entries also remain.
     for (let offset = 0; offset < midtransTxs.length; offset += 40) {
       const references = midtransTxs.slice(offset, offset + 40).map((tx: any) => tx.id);
       const { data: credits, error: creditError } = await supa.from("billing_transactions").select("*")
@@ -9368,6 +9376,8 @@ app.post(`${API_PREFIX}/billing/midtrans/create`, requireAuth, async (c) => {
     const supa = sb();
     if (await getPaymentMode(supa) !== "midtrans") return c.json(jsonFail("Midtrans sedang tidak aktif"), 409);
     if (!midtransCheckoutEnabled(user.auth_user_id)) return c.json(jsonFail("Checkout Midtrans belum tersedia untuk akun ini"), 403);
+    const minimumTokens = await getMinimumTopupTokens(supa);
+    if (tokens < minimumTokens) return c.json(jsonFail(`Minimal top-up ${minimumTokens} token`), 400);
     const environment = midtransEnvironment(Deno.env.get("MIDTRANS_IS_PRODUCTION"));
     const lockKey = `midtrans_checkout:${user.auth_user_id}`;
     const { data: lock, error: lockReadError } = await supa.from("key_info").select("value").eq("key", lockKey).maybeSingle();
@@ -9508,16 +9518,27 @@ app.post(`${API_PREFIX}/billing/midtrans/reconcile`, requireAuth, async (c) => {
     const user = c.get("authUser");
     const supa = sb();
     const environment = midtransEnvironment(Deno.env.get("MIDTRANS_IS_PRODUCTION"));
-    const { data, error } = await supa.rpc("claim_midtrans_reconciliation", {
-      p_environment: environment, p_org_id: user.org_id, p_limit: 5, p_lease_seconds: 300,
-    });
-    if (error) throw error;
-    const pending = (data ?? []).map((row: any) => row.order_record)
-      .filter((tx: any) => tx?.org_id === user.org_id && tx?.environment === environment && orderEnvironment(tx.id) === environment && tx.status === "pending");
-    const results = await Promise.all(pending.map(async (tx: any) => {
-      try { return { order_id: tx.id, ...(await reconcileMidtransOrder(supa, tx)) }; }
-      catch (error) { console.error("Midtrans user reconciliation failed", { order_id: tx.id, error: String(error) }); return { order_id: tx.id, kind: "error" }; }
-    }));
+    // An explicit refresh includes old orders outside the scheduler's recent
+    // window. Provider verification and the credit RPC remain idempotent.
+    const pending: any[] = [];
+    for (let offset = 0; ; offset += 500) {
+      const { data: page, error } = await supa.from("key_info").select("value")
+        .like("key", "midtrans_tx:%")
+        .filter("value->>org_id", "eq", user.org_id)
+        .filter("value->>status", "eq", "pending")
+        .order("key", { ascending: true }).range(offset, offset + 499);
+      if (error) throw error;
+      pending.push(...(page ?? []).map((row: any) => row.value)
+        .filter((tx: any) => tx?.environment === environment && orderEnvironment(tx.id) === environment));
+      if ((page ?? []).length < 500) break;
+    }
+    const results: any[] = [];
+    for (let offset = 0; offset < pending.length; offset += 5) {
+      results.push(...await Promise.all(pending.slice(offset, offset + 5).map(async (tx: any) => {
+        try { return { order_id: tx.id, ...(await reconcileMidtransOrder(supa, tx)) }; }
+        catch (error) { console.error("Midtrans user reconciliation failed", { order_id: tx.id, error: String(error) }); return { order_id: tx.id, kind: "error" }; }
+      })));
+    }
     return c.json(jsonOk({ checked: results.length, credited: results.filter((r: any) => r.kind === "credited").length, results }));
   } catch (error) {
     console.error("Midtrans reconciliation failed", error);
@@ -9772,7 +9793,7 @@ app.get(`${API_PREFIX}/billing/payment-settings`, requireAuth, async (c) => {
       .maybeSingle();
 
     if (error) return c.json(jsonFail(error.message), 500);
-    return c.json(jsonOk({ ...(data?.value || {}), payment_mode: data?.value?.payment_mode === "midtrans" ? "midtrans" : "manual", midtrans_checkout_enabled: midtransCheckoutEnabled(c.get("authUser").auth_user_id), midtrans_environment: midtransEnvironment(Deno.env.get("MIDTRANS_IS_PRODUCTION")) }));
+    return c.json(jsonOk({ ...(data?.value || {}), payment_mode: data?.value?.payment_mode === "midtrans" ? "midtrans" : "manual", minimum_topup_tokens: minimumTopupTokens(data?.value?.minimum_topup_tokens), midtrans_checkout_enabled: midtransCheckoutEnabled(c.get("authUser").auth_user_id), midtrans_environment: midtransEnvironment(Deno.env.get("MIDTRANS_IS_PRODUCTION")) }));
   } catch (e) {
     return c.json(jsonFail(e), 500);
   }
@@ -9782,27 +9803,26 @@ app.get(`${API_PREFIX}/billing/manual-requests`, requireAuth, async (c) => {
   try {
     const user = c.get("authUser");
     const supa = sb();
-    const { data, error } = await supa
-      .from("manual_payment_requests")
-      .select("*, destination:payment_destinations(id, method, provider_name, account_reference, account_holder, qris_object_path, instructions)")
-      .eq("org_id", user.org_id)
-      .order("created_at", { ascending: false })
-      .limit(100);
-
-    if (error) {
-      console.error("Manual payment list failed", error);
-      return c.json(jsonFail("Riwayat pembayaran belum dapat dimuat"), 500);
+    const requests: any[] = [];
+    for (let offset = 0; ; offset += 500) {
+      const { data: page, error } = await supa.from("manual_payment_requests")
+        .select("*, destination:payment_destinations(id, method, provider_name, account_reference, account_holder, qris_object_path, instructions)")
+        .eq("org_id", user.org_id).order("created_at", { ascending: false }).order("id", { ascending: false })
+        .range(offset, offset + 499);
+      if (error) throw error;
+      requests.push(...(page ?? []).map(paymentRequestDto));
+      if ((page ?? []).length < 500) break;
     }
-
-    const requests = (data ?? []).map(paymentRequestDto);
-    const { data: legacyRows, error: legacyError } = await supa
-      .from("key_info")
-      .select("value")
-      .like("key", `payment_request:${user.org_id}:%`)
-      .limit(100);
-    if (legacyError) console.warn("Legacy manual payment history load failed", legacyError);
+    const legacyRows: any[] = [];
+    for (let offset = 0; ; offset += 500) {
+      const { data: page, error } = await supa.from("key_info").select("key, value")
+        .like("key", `payment_request:${user.org_id}:%`).order("key", { ascending: true }).range(offset, offset + 499);
+      if (error) throw error;
+      legacyRows.push(...(page ?? []));
+      if ((page ?? []).length < 500) break;
+    }
     const knownIds = new Set(requests.map((request: any) => request.id));
-    for (const row of legacyRows ?? []) {
+    for (const row of legacyRows) {
       const legacy = legacyPaymentRequestDto(row.value);
       if (!knownIds.has(legacy.id)) requests.push({ ...legacy, legacy_manual: true });
     }
@@ -9826,6 +9846,8 @@ app.post(`${API_PREFIX}/billing/manual-requests`, requireAuth, async (c) => {
     if (!Number.isSafeInteger(requestedTokens) || requestedTokens <= 0) {
       return c.json(jsonFail("Jumlah token tidak valid"), 400);
     }
+    const minimumTokens = await getMinimumTopupTokens(supa);
+    if (requestedTokens < minimumTokens) return c.json(jsonFail(`Minimal top-up ${minimumTokens} token`), 400);
     if (!destinationId) {
       return c.json(jsonFail("Pilih metode pembayaran"), 400);
     }
@@ -10092,6 +10114,7 @@ app.get(`${API_PREFIX}/superadmin/payment-settings`, requireAuth, requireSuperad
     return c.json(jsonOk({
       ...(data?.value || {}),
       payment_mode: data?.value?.payment_mode === "midtrans" ? "midtrans" : "manual",
+      minimum_topup_tokens: minimumTopupTokens(data?.value?.minimum_topup_tokens),
       midtrans_ready: midtransConfigReady(),
       midtrans_checkout_enabled: midtransCheckoutPhase() !== "closed",
       midtrans_checkout_phase: midtransCheckoutPhase(),
@@ -10114,7 +10137,10 @@ app.put(`${API_PREFIX}/superadmin/payment-settings`, requireAuth, requireSuperad
     const supa = sb();
     const { data: current, error: readError } = await supa.from("key_info").select("value").eq("key", "payment_settings").maybeSingle();
     if (readError) return c.json(jsonFail(readError.message), 500);
-    const nextSettings = { ...(current?.value || {}), payment_mode: settings.payment_mode };
+    const proposedMinimum = settings.minimum_topup_tokens === undefined
+      ? minimumTopupTokens(current?.value?.minimum_topup_tokens) : settings.minimum_topup_tokens;
+    if (!validMinimumTopupTokens(proposedMinimum)) return c.json(jsonFail("Minimal top-up harus bilangan bulat antara 1 dan 1.000.000 token"), 400);
+    const nextSettings = { ...(current?.value || {}), payment_mode: settings.payment_mode, minimum_topup_tokens: proposedMinimum };
     const { error } = await supa
       .from("key_info")
       .upsert({ key: "payment_settings", value: nextSettings });
@@ -10129,49 +10155,73 @@ app.put(`${API_PREFIX}/superadmin/payment-settings`, requireAuth, requireSuperad
 app.get(`${API_PREFIX}/superadmin/manual-requests`, requireAuth, requireSuperadmin, async (c) => {
   try {
     const supa = sb();
-    const statusFilter = String(c.req.query("status") || "submitted").toLowerCase();
-    if (!["draft", "submitted", "approved", "rejected", "all"].includes(statusFilter)) {
+    const statusFilter = String(c.req.query("status") || "all").toLowerCase();
+    if (!["draft", "submitted", "approved", "rejected", "success", "pending", "cancelled", "expired", "failed", "review", "all"].includes(statusFilter)) {
       return c.json(jsonFail("Filter status pembayaran tidak valid"), 400);
     }
-    let requestQuery = supa
-      .from("manual_payment_requests")
-      .select("*, destination:payment_destinations(id, method, provider_name, account_reference, account_holder, qris_object_path, instructions), organization:orgs!org_id(name), requester:app_users!requested_by(email)")
-      .order("created_at", { ascending: false })
-      .limit(100);
-    if (statusFilter !== "all") requestQuery = requestQuery.eq("status", statusFilter);
-    const { data, error } = await requestQuery;
-    if (error) {
-      console.error("Manual payment review queue failed", error);
-      return c.json(jsonFail("Antrean verifikasi belum dapat dimuat"), 500);
+    const manualRequests: any[] = [];
+    for (let offset = 0; ; offset += 500) {
+      const { data: page, error } = await supa.from("manual_payment_requests")
+        .select("*, destination:payment_destinations(id, method, provider_name, account_reference, account_holder, qris_object_path, instructions), organization:orgs!org_id(name), requester:app_users!requested_by(email)")
+        .order("created_at", { ascending: false }).order("id", { ascending: false }).range(offset, offset + 499);
+      if (error) throw error;
+      manualRequests.push(...(page ?? []).map(paymentRequestDto));
+      if ((page ?? []).length < 500) break;
     }
-
-    const manualRequests = (data ?? []).map(paymentRequestDto);
-
-    const { data: legacyManualData, error: legacyManualError } = await supa
-      .from("key_info")
-      .select("value")
-      .like("key", "payment_request:%")
-      .limit(100);
-    if (legacyManualError) console.warn("Legacy manual payment queue load failed", legacyManualError);
+    const legacyManualData: any[] = [];
+    for (let offset = 0; ; offset += 500) {
+      const { data: page, error } = await supa.from("key_info").select("key, value")
+        .like("key", "payment_request:%").order("key", { ascending: true }).range(offset, offset + 499);
+      if (error) throw error;
+      legacyManualData.push(...(page ?? []));
+      if ((page ?? []).length < 500) break;
+    }
     const knownManualIds = new Set(manualRequests.map((request: any) => request.id));
-    for (const row of legacyManualData ?? []) {
+    for (const row of legacyManualData) {
       const legacy = legacyPaymentRequestDto(row.value);
-      if (!knownManualIds.has(legacy.id) && (statusFilter === "all" || legacy.status === statusFilter)) {
+      if (!knownManualIds.has(legacy.id)) {
         manualRequests.push({ ...legacy, legacy_manual: true });
       }
     }
 
-    // Gateway transactions are read-only here; only signed notifications credit tokens.
-    const { data: midtransData, error: midtransError } = await supa
-      .from("key_info")
-      .select("key, value")
-      .like("key", "midtrans_tx:%")
-      .limit(100);
-    if (midtransError) console.warn("Legacy gateway history load failed", midtransError);
+    // Read all gateway orders in stable pages, including historical rows.
+    const midtransRows: any[] = [];
+    for (let offset = 0; ; offset += 500) {
+      const { data: page, error: pageError } = await supa.from("key_info").select("key, value")
+        .like("key", "midtrans_tx:%").order("key", { ascending: true }).range(offset, offset + 499);
+      if (pageError) throw pageError;
+      midtransRows.push(...(page ?? []));
+      if ((page ?? []).length < 500) break;
+    }
+    const activeEnvironment = midtransEnvironment(Deno.env.get("MIDTRANS_IS_PRODUCTION"));
+    if (c.req.query("refresh") === "true") {
+      const pendingRows = midtransRows.filter((row) => row.value?.status === "pending" &&
+        row.value?.environment === activeEnvironment && orderEnvironment(row.value?.id) === activeEnvironment);
+      for (let offset = 0; offset < pendingRows.length; offset += 5) {
+        await Promise.all(pendingRows.slice(offset, offset + 5).map(async (row) => {
+          try {
+            await reconcileMidtransOrder(supa, row.value);
+            const { data: latest, error: latestError } = await supa.from("key_info").select("value").eq("key", row.key).single();
+            if (latestError) throw latestError;
+            row.value = latest.value;
+          } catch (error) { console.error("Superadmin payment refresh failed", { order_id: row.value?.id, error: String(error) }); }
+        }));
+      }
+    }
+    const ledgerByOrder = new Map<string, any>();
+    const references = midtransRows.map((row) => row.value?.id).filter((id): id is string => typeof id === "string");
+    for (let offset = 0; offset < references.length; offset += 40) {
+      const { data: ledgers, error: ledgerError } = await supa.from("billing_transactions")
+        .select("id, org_id, type, tokens_delta, amount_idr, provider, external_reference, created_at")
+        .eq("provider", "midtrans").in("external_reference", references.slice(offset, offset + 40));
+      if (ledgerError) throw ledgerError;
+      for (const ledger of ledgers ?? []) ledgerByOrder.set(ledger.external_reference, ledger);
+    }
     const { data: orgs } = await supa.from("orgs").select("id, name");
     const orgMap = new Map((orgs ?? []).map((org: any) => [org.id, org.name]));
-    const gatewayHistory = (midtransData ?? []).map((row: any) => {
+    const gatewayHistory = midtransRows.map((row: any) => {
       const value = row.value ?? {};
+      const paymentStatus = effectiveMidtransStatus(value, ledgerByOrder.get(value.id));
       return {
         id: value.id,
         org_name: orgMap.get(value.org_id) || "Organisasi Tidak Dikenal",
@@ -10181,24 +10231,17 @@ app.get(`${API_PREFIX}/superadmin/manual-requests`, requireAuth, requireSuperadm
         payment_method: "Midtrans",
         payment_reference: value.order_id || value.id,
         proof_available: false,
-        status: ["success", "settlement", "capture"].includes(value.status)
-          ? "approved"
-          : ["failed", "failure", "expire", "cancel", "deny"].includes(value.status)
-            ? "rejected"
-            : "submitted",
-        status_label: ["success", "settlement", "capture"].includes(value.status)
-          ? "Disetujui"
-          : ["failed", "failure", "expire", "cancel", "deny"].includes(value.status)
-            ? "Ditolak"
-            : "Menunggu Pembayaran",
+        status: paymentStatus,
+        status_label: midtransStatusLabel(paymentStatus),
         created_at: value.created_at,
         reviewed_at: value.updated_at || value.created_at,
         reviewed_by: "Midtrans",
         legacy_gateway: true,
       };
-    }).filter((request: any) => statusFilter === "all" || request.status === statusFilter);
+    });
 
-    const allPurchases = [...manualRequests, ...gatewayHistory];
+    const allPurchases = [...manualRequests, ...gatewayHistory]
+      .filter((request: any) => statusFilter === "all" || request.status === statusFilter);
     allPurchases.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime());
 
     return c.json(jsonOk(allPurchases));

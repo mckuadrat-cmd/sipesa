@@ -68,6 +68,7 @@ export type MidtransPayment = {
 };
 export type PaymentSettings = {
   payment_mode: PaymentMode;
+  minimum_topup_tokens: number;
   midtrans_ready?: boolean;
   midtrans_checkout_enabled?: boolean;
   midtrans_checkout_phase?: "closed" | "sandbox" | "test" | "public";
@@ -990,7 +991,7 @@ export const api = {
     return ok(res.data);
   },
 
-  async updateSuperadminPaymentSettings(settings: Pick<PaymentSettings, "payment_mode">): Promise<AppResult<PaymentSettings>> {
+  async updateSuperadminPaymentSettings(settings: Pick<PaymentSettings, "payment_mode" | "minimum_topup_tokens">): Promise<AppResult<PaymentSettings>> {
     const res = await apiFetch<PaymentSettings>(`${API_PREFIX}/superadmin/payment-settings`, {
       method: "PUT",
       body: JSON.stringify(settings),
@@ -999,8 +1000,8 @@ export const api = {
     return ok(res.data);
   },
 
-  async getSuperadminManualRequests(status = "submitted"): Promise<AppResult<any[]>> {
-    const res = await apiFetch<any>(`${API_PREFIX}/superadmin/manual-requests?status=${encodeURIComponent(status)}`, { method: "GET" });
+  async getSuperadminManualRequests(status = "all", refresh = false): Promise<AppResult<any[]>> {
+    const res = await apiFetch<any>(`${API_PREFIX}/superadmin/manual-requests?status=${encodeURIComponent(status)}${refresh ? "&refresh=true" : ""}`, { method: "GET" });
     if (isApiFail(res)) return fail(res.error);
     return ok(res.data ?? []);
   },
